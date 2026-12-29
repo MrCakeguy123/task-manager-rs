@@ -154,6 +154,15 @@ impl ProcMonitor {
         }
     }
 
+    /// Takes over user names that only administrators can read.
+    pub fn learn(&mut self, owners: &HashMap<u32, Arc<str>>) {
+        for (key, m) in self.metas.iter_mut() {
+            if let Some(n) = owners.get(&key.pid).filter(|n| **n != m.user) {
+                Arc::make_mut(m).user = n.clone();
+            }
+        }
+    }
+
     pub fn sample(&mut self) -> Result<Vec<Proc>> {
         self.query()?;
         let now = Instant::now();
@@ -450,6 +459,17 @@ fn command_line(h: HANDLE) -> Option<String> {
 
 // -------------------------------------------------------------- user names
 
+/// The owner of every process that Windows is willing to name.
+#[derive(Default)]
+pub struct Owners(UserNames);
+
+impl Owners {
+    pub fn list(&mut self) -> HashMap<u32, Arc<str>> {
+        self.0.read();
+        self.0.by_pid.iter().filter(|(_, n)| !n.is_empty()).map(|(p, n)| (*p, n.clone())).collect()
+    }
+}
+
 #[derive(Default)]
 struct UserNames {
     by_pid: HashMap<u32, Arc<str>>,
@@ -464,6 +484,10 @@ impl UserNames {
             self.me = std::env::var("USERNAME").unwrap_or_default();
         }
         self.service_accounts = crate::services::accounts_by_pid();
+        self.read();
+    }
+
+    fn read(&mut self) {
         let mut level = 1u32;
         let mut data = PWSTR::null();
         let mut count = 0u32;
@@ -516,7 +540,8 @@ impl UserNames {
         match lower.as_str() {
             "dwm.exe" => arc(&format!("DWM-{}", p.session)),
             "fontdrvhost.exe" => arc(&format!("UMFD-{}", p.session)),
-            _ if p.session == 0 || matches!(lower.as_str(), "csrss.exe" | "winlogon.exe") => arc("SYSTEM"),
+            "system" | "registry" | "secure system" | "memory compression" | "smss.exe" | "csrss.exe" | "wininit.exe" | "services.exe" | "lsass.exe" | "lsaiso.exe" | "winlogon.exe" | "system idle process" => arc("SYSTEM"),
+            // Better no name than a wrong one: programs of the user can run in the background session too.
             _ => arc(""),
         }
     }

@@ -10,6 +10,11 @@ input-output driver by namazso.
 | `PawnIO_setup.exe` 2.2.0, the unchanged official setup, in the releases only | GPL-2.0-or-later with an exception for programs that use the driver through its device interface | https://github.com/namazso/PawnIO, setup from https://github.com/namazso/PawnIO.Setup |
 | `IntelMSR.bin`, `AMDFamily17.bin`, `LpcIO.bin` 0.2.12, unchanged | LGPL-2.1-or-later, see [assets/pawnio/COPYING](assets/pawnio/COPYING) | https://github.com/namazso/PawnIO.Modules |
 
+## Setup
+
+The setup is made with [Inno Setup](https://jrsoftware.org/isinfo.php), copyright Jordan Russell and Martijn
+Laan, and contains its installer program. See its [license](https://jrsoftware.org/files/is/license.txt).
+
 ## Reference
 
 Register layouts of the monitoring chips follow the documentation in

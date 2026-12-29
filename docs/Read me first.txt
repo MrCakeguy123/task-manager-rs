@@ -8,6 +8,9 @@ Task Manager RS
    - Open with Ctrl+Shift+Esc
    Windows asks for administrator rights for each of them.
 
+This is the portable version. There is also a setup, which can update and remove the app:
+https://github.com/MrCakeguy123/task-manager-rs/releases/latest
+
 To remove it, turn both switches off, then delete this folder.
 Settings and history are in %LOCALAPPDATA%\taskmgr-rs.
 

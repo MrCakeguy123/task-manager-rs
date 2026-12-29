@@ -12,6 +12,7 @@ pub enum Res {
     Network,
     Gpu,
     Temp,
+    Battery,
 }
 
 #[derive(Clone, Debug)]
@@ -179,12 +180,14 @@ impl Theme {
             (Res::Network, true) => 0xEF8CCB,
             (Res::Gpu, true) => 0xA083C9,
             (Res::Temp, true) => 0xF2A65A,
+            (Res::Battery, true) => 0x7CC576,
             (Res::Cpu, false) => 0x0078D4,
             (Res::Memory, false) => 0x4F6BED,
             (Res::Disk, false) => 0x0E7878,
             (Res::Network, false) => 0xE43BA6,
             (Res::Gpu, false) => 0x8764B8,
             (Res::Temp, false) => 0xCA5010,
+            (Res::Battery, false) => 0x2E7D32,
         })
     }
 }
@@ -235,8 +238,8 @@ pub mod icon {
     pub const OPEN: char = '\u{E8A7}';
     pub const PROPERTIES: char = '\u{E90F}';
     pub const SHIELD: char = '\u{EA18}';
-    pub const DISCONNECT: char = '\u{E8CD}';
-    pub const ACCOUNTS: char = '\u{E779}';
+    pub const DISCONNECT: char = '\u{E8F8}';
+    pub const ACCOUNTS: char = '\u{E716}';
     pub const GRAPH: char = '\u{E9D2}';
     pub const THEME: char = '\u{E790}';
     pub const HOME: char = '\u{E80F}';
@@ -247,4 +250,13 @@ pub mod icon {
     pub const DELETE: char = '\u{E74D}';
     pub const TEMPERATURE: char = '\u{E9CA}';
     pub const WARNING: char = '\u{E7BA}';
+    pub const BOLT: char = '\u{E945}';
+    pub const BATTERY: char = '\u{E83F}';
+    pub const PLUG: char = '\u{E8AE}';
+    pub const BELL: char = '\u{EA8F}';
+    pub const DOWNLOAD: char = '\u{E896}';
+    pub const POWER: char = '\u{E7E8}';
+    pub const RENAME: char = '\u{E8AC}';
+    pub const HIDE: char = '\u{ED1A}';
+    pub const SMALL_VIEW: char = '\u{E8A0}';
 }

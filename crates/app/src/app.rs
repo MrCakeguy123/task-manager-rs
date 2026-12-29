@@ -12,13 +12,15 @@ use taskmgr_core::history::History;
 use taskmgr_core::process::ProcKey;
 use taskmgr_core::startup::{Source as StartSource, StartupItem};
 use taskmgr_core::system::Snapshot;
+use taskmgr_core::update::{self, Release};
 use windows::Win32::Foundation::HWND;
 
+use crate::alerts::Alerts;
 use crate::elevate::{self, Op};
 use crate::gfx::{rect, Align, Rect};
 use crate::live::Live;
 use crate::pages;
-use crate::settings::{CpuGraph, Look, Settings, Speed};
+use crate::settings::{AlertLimits, CpuGraph, Look, MiniRow, Settings, Speed};
 use crate::table::Col;
 use crate::theme::*;
 use crate::ui::{id, sub, Event, Key, Role, Ui};
@@ -131,6 +133,19 @@ pub enum Action {
     OpenOriginal,
     RestartElevated,
     UpdateInstalled,
+    /// Shows or hides the small view.
+    Mini(bool),
+    MiniRow(MiniRow),
+    MiniOpacity(u32),
+    MiniThrough(bool),
+    SetAlerts(AlertLimits),
+    /// A sensor's key and the name shown now.
+    AskRename(String, String),
+    HideSensor(String),
+    ShowSensors,
+    Autostart(bool),
+    CheckUpdates,
+    InstallUpdate,
     ResetSettings,
     Elevated(Op),
 }
@@ -193,6 +208,9 @@ pub enum Cmd {
     Refresh,
     Theme,
     OnTop,
+    Mini,
+    /// Title and text of a Windows notification.
+    Notify(String, String),
 }
 
 #[derive(Clone, Debug)]
@@ -200,6 +218,8 @@ pub enum Kind {
     Confirm(Action),
     Affinity { key: ProcKey, mask: usize, system: usize },
     Columns(&'static str),
+    /// The sensor's key, its own name and the text being typed.
+    Rename { key: String, own: String, text: String },
 }
 
 #[derive(Clone, Debug)]
@@ -234,6 +254,19 @@ pub enum Msg {
     Helper(elevate::Status),
     /// Whether an elevated copy has taken over.
     Restarted(bool),
+    /// What GitHub answered, and whether the user is waiting for it.
+    Update(Result<Release, String>, bool),
+    UpdateFailed(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Update {
+    /// Nothing newer is known.
+    #[default]
+    Current,
+    Asking,
+    Found(Release),
+    Installing(Release),
 }
 
 /// Why there are no CPU and motherboard readings.
@@ -269,6 +302,9 @@ pub struct App {
     pub live_actions: bool,
     /// GDI and USER object counts are only read while a column shows them.
     pub want_gui: bool,
+    alerts: Alerts,
+    pub update: Update,
+    ask_at: Instant,
     pub log: Vec<Action>,
     pub processes: pages::processes::State,
     pub processes_pending: Vec<u64>,
@@ -340,6 +376,10 @@ impl App {
             hwnd: HWND::default(),
             live_actions: true,
             want_gui: false,
+            alerts: Alerts::default(),
+            update: Update::default(),
+            // Not while everything else is starting.
+            ask_at: Instant::now() + Duration::from_secs(20),
             log: Vec::new(),
             tx,
             rx,
@@ -352,6 +392,10 @@ impl App {
 
     pub fn deliver(&mut self, s: Arc<Snapshot>) {
         self.live.add(&s);
+        for (title, text) in self.alerts.check(&s, &self.set) {
+            self.cmds.push(Cmd::Notify(title, text));
+        }
+        self.startup.rate(s.helper.as_deref());
         self.snap = Some(s);
         self.processes.follow(self.snap.as_ref());
     }
@@ -362,7 +406,7 @@ impl App {
         while let Ok(m) = self.rx.try_recv() {
             any = true;
             match m {
-                Msg::Startup(l) => self.startup.items = Some(l),
+                Msg::Startup(l) => self.startup.take(l, self.snap.as_ref().and_then(|s| s.helper.as_deref())),
                 Msg::Dumped(p) => {
                     let s = p.to_string_lossy().to_string();
                     self.say(&format!("Memory dump saved: {s}"), Some(("Open folder".into(), Action::Reveal(s))));
@@ -375,6 +419,13 @@ impl App {
                         self.helper_since = Some(Instant::now());
                     }
                     self.helper = s;
+                }
+                Msg::Update(r, asked) => self.answer(r, asked),
+                Msg::UpdateFailed(e) => {
+                    if let Update::Installing(r) = std::mem::take(&mut self.update) {
+                        self.update = Update::Found(r);
+                    }
+                    self.fail(&e);
                 }
                 Msg::Restarted(true) => self.cmds.push(Cmd::Quit),
                 Msg::Restarted(false) => self.fail("Restarting as administrator was cancelled."),
@@ -408,10 +459,45 @@ impl App {
                 any = true;
             }
         }
+        if self.live_actions && Instant::now() >= self.ask_at {
+            self.ask_at = Instant::now() + Duration::from_secs(3600);
+            let age = taskmgr_core::util::unix_ms() / 1000 - self.set.checked_at;
+            if self.set.check_updates && !(0..86_400).contains(&age) && self.update == Update::Current {
+                self.ask_github(false);
+            }
+        }
         if self.save_at.is_some_and(|t| Instant::now() >= t) {
             self.save_now();
         }
         any
+    }
+
+    fn ask_github(&mut self, asked: bool) {
+        self.update = Update::Asking;
+        let (tx, wake) = (self.tx.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Update(update::latest(), asked));
+            wake();
+        });
+    }
+
+    fn answer(&mut self, r: Result<Release, String>, asked: bool) {
+        self.update = Update::Current;
+        match r {
+            Ok(r) => {
+                self.set.checked_at = taskmgr_core::util::unix_ms() / 1000;
+                self.changed();
+                if update::is_newer(&r.version, env!("CARGO_PKG_VERSION")) {
+                    self.say(&format!("Version {} is available", r.version), Some(("Update".into(), Action::InstallUpdate)));
+                    self.update = Update::Found(r);
+                } else if asked {
+                    self.say("This is the newest version", None);
+                }
+            }
+            // Without a connection there is nothing to report unless somebody asked.
+            Err(e) if asked => self.fail(&format!("The check did not work: {}", e.trim())),
+            Err(_) => {}
+        }
     }
 
     pub fn say(&mut self, text: &str, action: Option<(String, Action)>) {
@@ -665,7 +751,10 @@ impl App {
             }
             Action::ResetSettings => {
                 let keep = (self.set.window, self.set.maximized);
-                self.set = Settings { window: keep.0, maximized: keep.1, ..Default::default() };
+                // Names given to sensors are the user's own work.
+                let (names, checked) = (std::mem::take(&mut self.set.sensor_names), self.set.checked_at);
+                self.set = Settings { window: keep.0, maximized: keep.1, sensor_names: names, checked_at: checked, ..Default::default() };
+                self.cmds.push(Cmd::Mini);
                 for t in ["processes", "history", "startup", "users", "details", "services"] {
                     *self.table(t).0 = Default::default();
                 }
@@ -681,6 +770,53 @@ impl App {
                 }
             }
             Action::CopyText(s) => crate::clipboard::set(&s),
+            Action::Mini(on) => {
+                self.set.mini.on = on;
+                self.cmds.push(Cmd::Mini);
+                self.changed();
+            }
+            Action::MiniRow(r) => {
+                let rows = &mut self.set.mini.rows;
+                match rows.iter().position(|x| *x == r) {
+                    Some(i) => drop(rows.remove(i)),
+                    None => rows.push(r),
+                }
+                self.cmds.push(Cmd::Mini);
+                self.changed();
+            }
+            Action::MiniOpacity(v) => {
+                self.set.mini.opacity = v.min(100);
+                self.cmds.push(Cmd::Mini);
+                self.changed();
+            }
+            Action::MiniThrough(on) => {
+                self.set.mini.through = on;
+                self.cmds.push(Cmd::Mini);
+                self.changed();
+            }
+            Action::SetAlerts(a) => {
+                self.set.alerts = a;
+                self.changed();
+            }
+            Action::AskRename(key, own) => {
+                let text = self.set.sensor_names.get(&key).cloned().unwrap_or_else(|| own.clone());
+                self.dialog = Some(Dialog {
+                    title: "Rename sensor".into(),
+                    text: format!("The sensor calls itself \"{own}\". Leave the field empty to use that name again."),
+                    ok: "Rename".into(),
+                    cancel: Some("Cancel".into()),
+                    kind: Kind::Rename { key, own, text },
+                    check: None,
+                });
+            }
+            Action::HideSensor(key) => {
+                self.set.hidden_sensors.insert(key);
+                self.changed();
+            }
+            Action::ShowSensors => {
+                self.set.hidden_sensors.clear();
+                self.changed();
+            }
             other => {
                 if self.live_actions {
                     self.outside(other);
@@ -740,6 +876,14 @@ impl App {
             }
             Action::ReplaceTaskManager(on) => self.run_elevated(Op::Replace(on)),
             Action::UpdateInstalled => self.run_elevated(Op::Update),
+            Action::Autostart(on) => {
+                if !elevate::set_autostart(on) {
+                    self.fail("Windows did not accept the change.");
+                }
+                self.check_helper();
+            }
+            Action::CheckUpdates => self.ask_github(true),
+            Action::InstallUpdate => self.install_update(),
             Action::OpenOriginal => {
                 if !elevate::open_windows_task_manager() {
                     self.fail("The Windows Task Manager could not be opened.");
@@ -755,6 +899,33 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Whether an update installs itself. The version without setup is replaced by hand, and a copy with
+    /// administrator rights must not pass them on to a downloaded file.
+    pub fn can_install(&self) -> bool {
+        self.helper.set_up && !self.elevated
+    }
+
+    fn install_update(&mut self) {
+        let Update::Found(r) = self.update.clone() else { return };
+        let Some(setup) = r.setup.clone().filter(|_| self.can_install()) else {
+            actions::open(update::RELEASES, "");
+            return;
+        };
+        self.say(&format!("Downloading version {}", r.version), None);
+        self.update = Update::Installing(r);
+        self.save_now();
+        let (tx, wake, dir) = (self.tx.clone(), self.wake.clone(), self.dir.join("update"));
+        std::thread::spawn(move || {
+            let done = update::download(&setup, &dir).and_then(|f| elevate::run_setup(&f.path));
+            let _ = tx.send(Msg::UpdateFailed(match done {
+                // Setup ends this app, so it is only still here when something went wrong.
+                Ok(()) => "The update is installed. Restart the app to use it.".into(),
+                Err(e) => e.trim().to_string(),
+            }));
+            wake();
+        });
     }
 
     fn window_result(&mut self, r: actions::Res) {
@@ -779,6 +950,10 @@ impl App {
     }
 
     pub fn load_page(&mut self) {
+        if self.live_actions {
+            // Left behind by an update, which ended the app that downloaded it.
+            let _ = std::fs::remove_dir_all(self.dir.join("update"));
+        }
         if self.page == Page::Startup {
             self.startup.load(&self.tx, &self.wake);
         }
@@ -926,7 +1101,7 @@ impl App {
             return;
         }
         match ui.ev {
-            Event::Key(Key::Letter('F')) if ui.mods.ctrl => {
+            Event::Key(Key::Letter('F')) if ui.mods.ctrl && self.searchable() => {
                 ui.m.focus = SEARCH;
                 ui.m.ring = true;
                 ui.ev = Event::Paint;
@@ -957,6 +1132,11 @@ impl App {
         }
     }
 
+    /// As in the original, pages without a list have no search box.
+    fn searchable(&self) -> bool {
+        !matches!(self.page, Page::Performance | Page::Settings)
+    }
+
     fn title_bar(&mut self, ui: &mut Ui, b: Rect) {
         let t = ui.t;
         let fg = if self.focused { t.text } else { t.text3 };
@@ -966,7 +1146,7 @@ impl App {
         }
 
         let s = search_rect(b.w);
-        if s.w > 60.0 {
+        if s.w > 60.0 && self.searchable() {
             let focus = ui.m.focus == SEARCH;
             ui.c.fill_round(s, 4.0, if focus { t.field_focus } else { t.control });
             if t.dark && !focus {
@@ -1038,6 +1218,9 @@ impl App {
             // The gear is a drawing in the original, a little smaller than the font's.
             let size = if p == Page::Settings { 15.0 } else { 16.0 };
             ui.c.glyph(p.icon(), rect(s.x + 12.0, s.y, 16.0, s.h), size, if resp.held { t.text2 } else { t.text });
+            if p == Page::Settings && matches!(self.update, Update::Found(_)) {
+                ui.c.circle(s.x + 29.0, s.y + 10.0, 4.0, t.accent);
+            }
             if open {
                 ui.clip(s, |ui| ui.c.text(p.title(), s.from_left(44.0), BODY, t.text, Align::Left));
             } else {
@@ -1154,6 +1337,7 @@ impl App {
         let extra = match &d.kind {
             Kind::Affinity { system, .. } => 40.0 + (logical(*system).len() as f32 / 4.0).ceil() * 32.0 + 8.0,
             Kind::Columns(_) => (b.h - 300.0).clamp(160.0, 420.0),
+            Kind::Rename { .. } => 44.0,
             _ => 0.0,
         };
         let check_h = if d.check.is_some() { 40.0 } else { 0.0 };
@@ -1221,6 +1405,22 @@ impl App {
                 }
                 y += extra;
             }
+            Kind::Rename { text, .. } => {
+                let fid = id("rename");
+                let field = rect(x, y + 12.0, inner, 32.0);
+                // Whatever had the focus on the page behind gives it to the name.
+                if ![fid, id("dialog-ok"), id("dialog-cancel")].contains(&ui.m.focus) {
+                    ui.m.focus = fid;
+                }
+                let on = ui.m.focus == fid;
+                ui.c.fill_round(field, 4.0, if on { t.field_focus } else { t.control });
+                ui.c.stroke_round(field, 4.0, t.control_edge, ui.c.hair());
+                if on {
+                    ui.c.hline(field.x + 2.0, field.bottom() - 2.0, field.w - 4.0, t.accent);
+                }
+                ui.text_field(fid, rect(field.x + 11.0, field.y, field.w - 22.0, field.h), text, "Name");
+                y += extra;
+            }
             _ => {}
         }
         if let Some((label, on)) = &mut d.check {
@@ -1239,7 +1439,7 @@ impl App {
         let mut cancel = d.cancel.as_ref().is_some_and(|c| ui.button(id("dialog-cancel"), rect(x + bw + 8.0, by, bw, 32.0), c, false, true));
         match ui.ev {
             Event::Key(Key::Escape) => cancel = true,
-            Event::Key(Key::Enter) if ui.m.focus == 0 && ready => ok = true,
+            Event::Key(Key::Enter) if (ui.m.focus == 0 || ui.m.focus == id("rename")) && ready => ok = true,
             _ => {}
         }
         if ok {
@@ -1250,6 +1450,15 @@ impl App {
             match d.kind {
                 Kind::Confirm(a) => self.act(a),
                 Kind::Affinity { key, mask, .. } => self.act(Action::Affinity(key, mask)),
+                Kind::Rename { key, own, text } => {
+                    let name: String = text.trim().chars().take(60).collect();
+                    if name.is_empty() || name == own {
+                        self.set.sensor_names.remove(&key);
+                    } else {
+                        self.set.sensor_names.insert(key, name);
+                    }
+                    self.changed();
+                }
                 _ => {}
             }
         } else if !cancel {

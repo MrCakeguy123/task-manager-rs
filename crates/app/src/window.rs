@@ -28,13 +28,15 @@ use crate::theme::{system_dark, Theme, CAPTION};
 use crate::ui::{Btn, Cursor, Event, Key, Memory, Mods, Role, Ui};
 use crate::uia::{self, APP_UIA};
 
+/// Setup looks for this name, see `elevated::WINDOW_CLASS`.
 const CLASS: PCWSTR = w!("TaskManagerRsWindow");
 const POPUP_CLASS: PCWSTR = w!("TaskManagerRsPopup");
 const APP_SNAPSHOT: u32 = WM_APP + 1;
 const APP_WAKE: u32 = WM_APP + 2;
 const APP_SHOW: u32 = WM_APP + 3;
 const APP_TRAY: u32 = WM_APP + 4;
-const APP_QUIT: u32 = WM_APP + 5;
+const APP_QUIT: u32 = taskmgr_core::elevated::QUIT_MESSAGE;
+const MINI_CLASS: PCWSTR = w!("TaskManagerRsSmallView");
 const TICK: usize = 1;
 
 /// A borderless window above the main one, for a menu level or a tooltip.
@@ -66,6 +68,21 @@ impl Popup {
 }
 
 impl Drop for Popup {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+/// The small view above other windows.
+struct Mini {
+    hwnd: HWND,
+    canvas: Canvas,
+    rows: usize,
+}
+
+impl Drop for Mini {
     fn drop(&mut self) {
         unsafe {
             let _ = DestroyWindow(self.hwnd);
@@ -107,6 +124,14 @@ struct Host {
     tray: bool,
     tray_icon: Option<HICON>,
     tray_level: i32,
+    mini: Option<Mini>,
+    /// Closed small views. Their windows go once the application state is free again.
+    closed: Vec<Mini>,
+    toasts: Vec<windows::UI::Notifications::ToastNotification>,
+    /// The icon has to stay while its notification is on screen.
+    notice_until: Option<Instant>,
+    /// Started in the notification area and not opened yet.
+    unseen: bool,
     hidden: bool,
     dirty: bool,
     tree: uia::Tree,
@@ -124,6 +149,7 @@ enum After {
     Quit,
     OnTop(bool),
     Hide,
+    Discard(Box<Mini>),
 }
 
 fn set_attr(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, v: i32) {
@@ -203,9 +229,12 @@ impl Host {
                     }
                 }
                 Cmd::Theme => self.retheme(),
+                Cmd::Mini => self.sync_mini(),
+                Cmd::Notify(title, text) => self.notify(&title, &text),
             }
         }
         self.sync_tray();
+        out.extend(self.closed.drain(..).map(|m| After::Discard(Box::new(m))));
         out
     }
 
@@ -566,7 +595,8 @@ impl Host {
     // -------------------------------------------------- notification area
 
     fn sync_tray(&mut self) {
-        let want = self.app.set.hide_minimized || self.app.set.keep_running || self.hidden;
+        let notice = self.notice_until.is_some_and(|t| Instant::now() < t);
+        let want = self.app.set.hide_minimized || self.app.set.keep_running || self.app.set.mini.on || self.hidden || notice;
         if want != self.tray {
             self.tray = want;
             self.tray_level = -1;
@@ -618,8 +648,122 @@ impl Host {
                 }
             }
         }
+        let done = unsafe { Shell_NotifyIconW(if first { NIM_ADD } else { NIM_MODIFY }, &d) }.as_bool();
+        if first && !done {
+            // Explorer is busy at sign-in; the next reading tries again.
+            self.tray_level = -1;
+        }
+    }
+
+    fn notify(&mut self, title: &str, text: &str) {
+        let main = self.hwnd.0 as isize;
+        let open = move || unsafe {
+            let _ = PostMessageW(Some(HWND(main as *mut _)), APP_SHOW, WPARAM(0), LPARAM(0));
+        };
+        match crate::toast::show(title, text, open) {
+            Ok(t) => {
+                // Its click only arrives while it exists here.
+                self.toasts.push(t);
+                if self.toasts.len() > 20 {
+                    self.toasts.remove(0);
+                }
+                return;
+            }
+            Err(e) => log(&format!("notification: {e}")),
+        }
+        self.notice_until = Some(Instant::now() + Duration::from_secs(20));
+        self.sync_tray();
+        let mut d = self.tray_data();
+        d.uFlags = NIF_INFO;
+        // During "Do not disturb" Windows shows no banner, but keeps it in the notification list.
+        d.dwInfoFlags = NIIF_WARNING;
+        for (a, b) in d.szInfoTitle.iter_mut().take(63).zip(title.encode_utf16()) {
+            *a = b;
+        }
+        for (a, b) in d.szInfo.iter_mut().take(255).zip(text.encode_utf16()) {
+            *a = b;
+        }
         unsafe {
-            let _ = Shell_NotifyIconW(if first { NIM_ADD } else { NIM_MODIFY }, &d);
+            if !Shell_NotifyIconW(NIM_MODIFY, &d).as_bool() {
+                log(&format!("the notification \"{title}\" was not accepted"));
+            }
+        }
+    }
+
+    // -------------------------------------------------------- small view
+
+    /// Brings the small view in line with the settings.
+    fn sync_mini(&mut self) {
+        if !self.app.set.mini.on {
+            self.closed.extend(self.mini.take());
+            return;
+        }
+        if self.mini.is_none() {
+            self.mini = self.open_mini();
+        }
+        if let Some(m) = &self.mini {
+            // Only layered windows can let clicks through.
+            let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+            unsafe {
+                let old = GetWindowLongPtrW(m.hwnd, GWL_EXSTYLE);
+                let new = if self.app.set.mini.through { old | ex.0 as isize } else { old & !(ex.0 as isize) };
+                if old != new {
+                    SetWindowLongPtrW(m.hwnd, GWL_EXSTYLE, new);
+                    if self.app.set.mini.through {
+                        let _ = SetLayeredWindowAttributes(m.hwnd, COLORREF(0), 255, LWA_ALPHA);
+                    }
+                }
+            }
+        }
+        self.paint_mini();
+    }
+
+    fn open_mini(&self) -> Option<Mini> {
+        unsafe {
+            let module = GetModuleHandleW(None).ok()?;
+            let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP;
+            let hwnd = CreateWindowExW(ex, MINI_CLASS, w!("Task Manager small view"), WS_POPUP, 0, 0, 10, 10, None, None, Some(module.into()), None).ok()?;
+            let mut at = self.app.set.mini.place.map(|[x, y]| POINT { x, y });
+            // A screen that has been unplugged must not take the view with it.
+            if at.is_some_and(|p| MonitorFromPoint(POINT { x: p.x + 40, y: p.y + 10 }, MONITOR_DEFAULTTONULL).is_invalid()) {
+                at = None;
+            }
+            let at = at.unwrap_or_else(|| {
+                let wa = work_area(POINT { x: 0, y: 0 });
+                POINT { x: wa.left + 16, y: wa.top + 16 }
+            });
+            let _ = SetWindowPos(hwnd, None, at.x, at.y, 10, 10, SWP_NOZORDER | SWP_NOACTIVATE);
+            let canvas = Canvas::for_window(self.gfx.clone(), hwnd, 10, 10, scale_of(hwnd)).ok()?;
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            Some(Mini { hwnd, canvas, rows: usize::MAX })
+        }
+    }
+
+    fn paint_mini(&mut self) {
+        let (Some(m), Some(s)) = (&mut self.mini, &self.app.snap) else { return };
+        let rows = crate::mini::rows(s, &self.app.set);
+        let scale = scale_of(m.hwnd);
+        if m.rows != rows.len() || m.canvas.scale != scale {
+            m.rows = rows.len();
+            let (w, h) = crate::mini::size(rows.len());
+            let (w, h) = ((w * scale).ceil() as i32, (h * scale).ceil() as i32);
+            unsafe {
+                let _ = SetWindowPos(m.hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            let _ = m.canvas.resize(w as u32, h as u32, scale);
+        }
+        // Games that open later put themselves on top as well.
+        unsafe {
+            let _ = SetWindowPos(m.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        let opacity = self.app.set.mini.opacity as f32 / 100.0;
+        let ok = m.canvas.begin().and_then(|_| {
+            crate::mini::draw(&m.canvas, &Theme::load(true), &rows, opacity);
+            m.canvas.end()
+        });
+        if ok.is_err() {
+            // The graphics driver was reset: the next reading opens it anew.
+            self.closed.extend(self.mini.take());
         }
     }
 
@@ -635,6 +779,9 @@ impl Host {
                 }
             }
             self.tray_update(false);
+            if self.app.set.mini.on {
+                if self.mini.is_none() { self.sync_mini() } else { self.paint_mini() }
+            }
             self.invalidate();
         }
         self.commands()
@@ -646,7 +793,10 @@ impl Host {
             if GetWindowPlacement(self.hwnd, &mut p).is_ok() {
                 let r = p.rcNormalPosition;
                 self.app.set.window = Some([r.left, r.top, r.right - r.left, r.bottom - r.top]);
-                self.app.set.maximized = IsZoomed(self.hwnd).as_bool();
+                // A window that was never opened says nothing about it.
+                if !self.unseen {
+                    self.app.set.maximized = IsZoomed(self.hwnd).as_bool();
+                }
             }
         }
     }
@@ -717,6 +867,8 @@ pub struct Start {
     pub data: Option<std::path::PathBuf>,
     /// Allows a second window next to a running one, for tests.
     pub separate: bool,
+    /// Shows only the icon in the notification area.
+    pub tray: bool,
 }
 
 pub fn run(start: Start) -> anyhow::Result<()> {
@@ -729,6 +881,9 @@ pub fn run(start: Start) -> anyhow::Result<()> {
         if start.take_over {
             WaitForSingleObject(mutex, 6000);
         } else if already && !start.separate {
+            if start.tray {
+                return Ok(());
+            }
             if let Ok(h) = FindWindowW(CLASS, PCWSTR::null()) {
                 let mut pid = 0;
                 GetWindowThreadProcessId(h, Some(&mut pid));
@@ -753,6 +908,8 @@ pub fn run(start: Start) -> anyhow::Result<()> {
         };
         RegisterClassExW(&class);
         RegisterClassExW(&WNDCLASSEXW { lpfnWndProc: Some(popup_proc), lpszClassName: POPUP_CLASS, hIcon: HICON::default(), hIconSm: HICON::default(), style: CS_DROPSHADOW, ..class });
+
+        RegisterClassExW(&WNDCLASSEXW { lpfnWndProc: Some(mini_proc), lpszClassName: MINI_CLASS, hIcon: HICON::default(), hIconSm: HICON::default(), hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..class });
 
         let dir = start.data.clone().unwrap_or_else(data_dir);
         let hwnd = CreateWindowExW(
@@ -816,7 +973,12 @@ pub fn run(start: Start) -> anyhow::Result<()> {
             tray: false,
             tray_icon: None,
             tray_level: -1,
-            hidden: false,
+            mini: None,
+            closed: Vec::new(),
+            toasts: Vec::new(),
+            notice_until: None,
+            unseen: start.tray,
+            hidden: start.tray,
             dirty: true,
             tree: Default::default(),
         };
@@ -841,7 +1003,11 @@ pub fn run(start: Start) -> anyhow::Result<()> {
             h.pass(Event::Move, false);
             h.paint();
         });
-        let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
+        if start.tray {
+            act(hwnd, |h| h.commands());
+        } else {
+            let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
+        }
         SetTimer(Some(hwnd), TICK, 60, None);
         std::thread::spawn(elevate::start_sensors);
 
@@ -894,6 +1060,7 @@ fn after(hwnd: HWND, list: Vec<After>) {
                 After::OnTop(on) => {
                     let _ = SetWindowPos(hwnd, Some(if on { HWND_TOPMOST } else { HWND_NOTOPMOST }), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 }
+                After::Discard(m) => drop(m),
                 After::Hide => {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
@@ -908,11 +1075,12 @@ fn act(hwnd: HWND, f: impl FnOnce(&mut Host) -> Vec<After>) {
 }
 
 unsafe fn restore(hwnd: HWND) {
-    with(|h| {
+    let first = with(|h| {
         h.hidden = false;
         h.invalidate();
+        std::mem::take(&mut h.unseen) && h.app.set.maximized
     });
-    let _ = ShowWindow(hwnd, if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
+    let _ = ShowWindow(hwnd, if first == Some(true) { SW_SHOWMAXIMIZED } else if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
     let _ = SetForegroundWindow(hwnd);
     act(hwnd, |h| h.commands());
 }
@@ -950,6 +1118,78 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         _ => DefWindowProcW(hwnd, msg, w, l),
     }
+}
+
+unsafe extern "system" fn mini_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        // The whole view is a handle to drag it by.
+        WM_NCHITTEST => LRESULT(HTCAPTION as isize),
+        WM_NCRBUTTONUP => {
+            mini_menu(hwnd, point(lp));
+            LRESULT(0)
+        }
+        WM_NCLBUTTONDBLCLK => {
+            if let Some(main) = with(|h| h.hwnd) {
+                restore(main);
+            }
+            LRESULT(0)
+        }
+        WM_EXITSIZEMOVE => {
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_ok() {
+                with(|h| {
+                    h.app.set.mini.place = Some([r.left, r.top]);
+                    h.app.changed();
+                    // The other screen may have another scale.
+                    h.paint_mini();
+                });
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => LRESULT(0),
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe fn mini_menu(hwnd: HWND, p: POINT) {
+    use crate::app::Action;
+    use crate::settings::{MiniRow, MiniView};
+    let Some((main, set)) = with(|h| (h.hwnd, h.app.set.mini.clone())) else { return };
+    let (Ok(m), Ok(sub)) = (CreatePopupMenu(), CreatePopupMenu()) else { return };
+    let tick = |on: bool| MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED };
+    for (i, r) in MiniRow::ALL.iter().enumerate() {
+        let _ = AppendMenuW(m, tick(set.rows.contains(r)), 10 + i, &HSTRING::from(r.label()));
+    }
+    let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+    for (i, v) in MiniView::OPACITIES.iter().enumerate() {
+        let _ = AppendMenuW(sub, tick(set.opacity == *v), 30 + i, &HSTRING::from(if *v == 0 { "None".to_string() } else { format!("{v}%") }));
+    }
+    let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, w!("Background"));
+    let _ = AppendMenuW(m, tick(set.through), 1, w!("Click through"));
+    let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(m, MF_STRING, 2, w!("Open Task Manager"));
+    let _ = AppendMenuW(m, MF_STRING, 3, w!("Close small view"));
+    let _ = SetForegroundWindow(hwnd);
+    let c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, hwnd, None);
+    let _ = DestroyMenu(m);
+    let a = match c.0 {
+        1 => Action::MiniThrough(true),
+        2 => return restore(main),
+        3 => Action::Mini(false),
+        i @ 10..=15 => Action::MiniRow(MiniRow::ALL[i as usize - 10]),
+        i @ 30..=34 => Action::MiniOpacity(MiniView::OPACITIES[i as usize - 30]),
+        _ => return,
+    };
+    let note = a == Action::MiniThrough(true);
+    act(main, |h| {
+        h.app.act(a);
+        if note {
+            h.notify("The small view lets clicks through", "Turn this off with a right click on the Task Manager icon in the notification area.");
+        }
+        h.commands()
+    });
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1261,6 +1501,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if h.mem.accessible && !uia::listening() {
                     h.mem.accessible = false;
                 }
+                if h.notice_until.is_some_and(|t| Instant::now() >= t) {
+                    h.notice_until = None;
+                    h.sync_tray();
+                }
                 h.menu_tick();
                 h.tip_tick();
                 if h.app.poll() {
@@ -1298,6 +1542,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             match lp.0 as u32 & 0xFFFF {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => restore(hwnd),
                 WM_RBUTTONUP | WM_CONTEXTMENU => tray_menu(hwnd),
+                NIN_BALLOONUSERCLICK => restore(hwnd),
                 _ => {}
             }
             zero
@@ -1306,11 +1551,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let hide = with(|h| {
                 h.remember_place();
                 h.app.save_now();
-                if h.app.set.keep_running {
+                // The small view would go with the app, so it keeps it running too.
+                let stay = h.app.set.keep_running || h.app.set.mini.on;
+                if stay {
                     h.hidden = true;
                     h.sync_tray();
                 }
-                h.app.set.keep_running
+                stay
             });
             if hide == Some(true) { after(hwnd, vec![After::Hide]) } else { let _ = DestroyWindow(hwnd); }
             zero
@@ -1338,6 +1585,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             with(|h| {
                 h.menus = Menus::default();
                 h.tip = None;
+                h.mini = None;
                 if h.tray {
                     let _ = Shell_NotifyIconW(NIM_DELETE, &h.tray_data());
                 }
@@ -1394,9 +1642,14 @@ unsafe fn system_menu(hwnd: HWND, p: POINT) {
 
 unsafe fn tray_menu(hwnd: HWND) {
     let Ok(m) = CreatePopupMenu() else { return };
-    let top = with(|h| h.app.set.on_top).unwrap_or(false);
+    let Some((top, mini, through)) = with(|h| (h.app.set.on_top, h.app.set.mini.on, h.app.set.mini.through)) else { return };
+    let tick = |on: bool| MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED };
     let _ = AppendMenuW(m, MF_STRING, 1, w!("Open Task Manager"));
-    let _ = AppendMenuW(m, MF_STRING | if top { MF_CHECKED } else { MF_UNCHECKED }, 2, w!("Always on top"));
+    let _ = AppendMenuW(m, tick(top), 2, w!("Always on top"));
+    let _ = AppendMenuW(m, tick(mini), 4, w!("Small view"));
+    if mini {
+        let _ = AppendMenuW(m, tick(through), 5, w!("Click through the small view"));
+    }
     let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(m, MF_STRING, 3, w!("Exit"));
     let _ = SetMenuDefaultItem(m, 1, 0);
@@ -1417,6 +1670,10 @@ unsafe fn tray_menu(hwnd: HWND) {
         3 => {
             let _ = PostMessageW(Some(hwnd), APP_QUIT, WPARAM(0), LPARAM(0));
         }
+        4 | 5 => act(hwnd, |h| {
+            h.app.act(if c.0 == 4 { crate::app::Action::Mini(!mini) } else { crate::app::Action::MiniThrough(!through) });
+            h.commands()
+        }),
         _ => {}
     }
 }

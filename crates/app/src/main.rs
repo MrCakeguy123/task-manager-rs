@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 //! A Windows 11 style task manager.
 
+mod alerts;
 mod app;
 mod chart;
 mod clipboard;
@@ -11,11 +12,13 @@ mod gfx;
 mod icons;
 mod live;
 mod menu;
+mod mini;
 mod pages;
 mod settings;
 mod snapshot;
 mod table;
 mod theme;
+mod toast;
 mod ui;
 mod uia;
 mod window;
@@ -53,6 +56,8 @@ fn main() {
             inactive: args.iter().any(|a| a == "--inactive"),
             sample_history: args.iter().any(|a| a == "--sample-history"),
             demo: args.iter().any(|a| a == "--demo"),
+            battery: value("--battery"),
+            mini: args.iter().any(|a| a == "--mini"),
         };
         if let Err(e) = snapshot::run(&o) {
             println!("snapshot failed: {e:#}");
@@ -61,12 +66,23 @@ fn main() {
         return;
     }
     let flag = |f: &str| args.iter().any(|a| a == f);
+    if flag("--replaces") && elevate::is_elevated() && elevate::take_pass() {
+        elevate::open_windows_task_manager();
+        return;
+    }
+    if flag("--original") {
+        elevate::open_windows_task_manager();
+        // The original asks for its second start only after this one.
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        return;
+    }
     let start = window::Start {
         // Windows itself starts Task Manager with /startup from its notifications.
         page: value("--page").and_then(|p| Page::from_name(&p)).or_else(|| flag("/startup").then_some(Page::Startup)),
         take_over: flag("--take-over"),
         data: value("--data").map(PathBuf::from),
         separate: flag("--separate"),
+        tray: flag("--tray"),
     };
     if let Err(e) = window::run(start) {
         window::log(&format!("could not start: {e:#}"));

@@ -109,12 +109,13 @@ pub fn show(app: &mut App, ui: &mut Ui, sheet: Rect) {
         (icon::PLAY, "Start", on(&|s| s.state == Svc::Stopped && s.start != "Disabled")),
         (icon::STOP, "Stop", on(&|s| s.can_stop)),
         (icon::RESTART, "Restart", on(&|s| s.can_stop)),
-        (icon::MORE, "", true),
+        (icon::OPEN, "Open Services", true),
+        (icon::MORE, "", sel.is_some()),
     ];
     if let Some((i, pos)) = app.header(ui, sheet, "Services", &buttons) {
         match (i, sel) {
-            (3, Some(s)) => app.menu(menu(s), pos),
-            (3, None) => app.menu(vec![Item::new("Open Services", Action::OpenProgram("services.msc", "")).icon(icon::SERVICES)], pos),
+            (3, _) => app.act(Action::OpenProgram("services.msc", "")),
+            (4, Some(s)) => app.menu(menu(s), pos),
             (i, Some(s)) => app.act(Action::Service(["start", "stop", "restart"][i.min(2)], s.name.to_string())),
             _ => {}
         }

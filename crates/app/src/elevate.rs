@@ -22,6 +22,10 @@ pub struct Status {
     pub other: Option<String>,
     /// The installed copy comes from another build than this one.
     pub outdated: bool,
+    /// Starts in the notification area at sign-in.
+    pub autostart: bool,
+    /// Setup put this copy in place, so an update can install itself.
+    pub set_up: bool,
 }
 
 pub fn status() -> Status {
@@ -32,7 +36,32 @@ pub fn status() -> Status {
         replaced: r.as_deref().is_some_and(elevated::is_ours),
         other: r.filter(|r| !elevated::is_ours(r)),
         outdated: elevated::outdated(),
+        autostart: autostart(),
+        set_up: elevated::runs_installed(),
     }
+}
+
+const RUN_NAME: &str = "TaskManagerRS";
+
+fn autostart_command() -> Option<String> {
+    Some(format!("\"{}\" --tray", std::env::current_exe().ok()?.display()))
+}
+
+fn autostart() -> bool {
+    let c = taskmgr_core::startup::run_command(RUN_NAME);
+    c.is_some() && c == autostart_command()
+}
+
+pub fn set_autostart(on: bool) -> bool {
+    let c = autostart_command();
+    taskmgr_core::startup::set_run(RUN_NAME, c.as_deref().filter(|_| on)).is_ok()
+}
+
+/// Runs a downloaded setup, which asks for administrator rights itself, closes this app and opens it
+/// again. Returns only when that did not happen.
+pub fn run_setup(setup: &std::path::Path) -> Result<(), String> {
+    let s = std::process::Command::new(setup).args(["/SP-", "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/reopen=1"]).status().map_err(|e| e.to_string())?;
+    if s.success() { Ok(()) } else { Err("The update was not installed.".into()) }
 }
 
 fn driver_present() -> bool {
@@ -55,7 +84,9 @@ pub fn is_elevated() -> bool {
 
 fn helper() -> Option<PathBuf> {
     let own = std::env::current_exe().ok()?.parent()?.join(HELPER_EXE);
-    [own, elevated::install_dir().join(HELPER_EXE)].into_iter().find(|p| p.exists())
+    let installed = elevated::install_dir().join(HELPER_EXE);
+    // What setup installed is not replaced by files from another folder.
+    (if elevated::set_up() { [installed, own] } else { [own, installed] }).into_iter().find(|p| p.exists())
 }
 
 /// Runs one operation elevated and waits for it. Windows shows its own prompt first.
@@ -72,6 +103,9 @@ pub fn run(owner: HWND, op: &Op) -> Result<(), String> {
     }
     if code == 0 {
         return Ok(());
+    }
+    if code == elevated::OTHER_USER {
+        return Err("The sensors need a user account with administrator rights of its own.".into());
     }
     let hr = if code & 0x8000_0000 != 0 { code } else { 0x8007_0000 | code };
     Err(format!("Windows refused, even with administrator rights: {}", windows::core::HRESULT(hr as i32).message().trim()))
@@ -97,6 +131,29 @@ pub fn start_sensors() {
     }
 }
 
+const PASS: windows::core::PCWSTR = windows::core::w!("Local\\TaskManagerRS-OpenOriginal");
+
+/// The original starts itself again with administrator rights, and Windows redirects that start here.
+/// While a pass is open, the copy that gets it hands over to the original.
+fn open_pass() {
+    use windows::Win32::System::Threading::CreateEventW;
+    if let Ok(e) = unsafe { CreateEventW(None, true, false, PASS) } {
+        let e = Owned(e);
+        std::thread::spawn(move || unsafe {
+            WaitForSingleObject(e.0, 15_000);
+            drop(e);
+        });
+    }
+}
+
+/// Uses up the pass. True when this copy was started in place of the original on purpose.
+pub fn take_pass() -> bool {
+    use windows::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE, SYNCHRONIZATION_SYNCHRONIZE};
+    let Ok(e) = (unsafe { OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE, false, PASS) }) else { return false };
+    let e = Owned(e);
+    unsafe { WaitForSingleObject(e.0, 0).0 != 0 && SetEvent(e.0).is_ok() }
+}
+
 /// Opens the original Task Manager even while this app replaces it: a process created for debugging
 /// skips the redirection.
 pub fn open_windows_task_manager() -> bool {
@@ -113,6 +170,9 @@ pub fn open_windows_task_manager() -> bool {
         taskmgr_core::actions::open(&path, "");
         return true;
     }
+    if !is_elevated() {
+        open_pass();
+    }
     unsafe {
         // Without this, an unelevated start fails because the program asks for elevation.
         std::env::set_var("__COMPAT_LAYER", "RunAsInvoker");
@@ -127,5 +187,18 @@ pub fn open_windows_task_manager() -> bool {
             drop((Owned(pi.hProcess), Owned(pi.hThread)));
         }
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pass_works_once() {
+        assert!(!take_pass());
+        open_pass();
+        assert!(take_pass());
+        assert!(!take_pass());
     }
 }

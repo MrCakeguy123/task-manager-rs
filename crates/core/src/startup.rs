@@ -3,19 +3,20 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Management::Deployment::PackageManager;
 use windows::Win32::Storage::Packaging::Appx::{ClosePackageInfo, GetPackageApplicationIds, GetPackagesByPackageFamily, OpenPackageInfoByFullName};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE,
-    KEY_WOW64_64KEY, REG_BINARY, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_VALUE_TYPE,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE,
+    KEY_WOW64_64KEY, REG_BINARY, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::core::Interface;
 
-use crate::util::{arc, expand_env, file_name, from_wide, reg_binary, reg_dword, reg_sz_data, RegKey};
+use crate::util::{arc, expand_env, file_name, from_wide, parent_dir, reg_binary, reg_dword, reg_sz_data, RegKey};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Source {
@@ -72,7 +73,7 @@ impl Source {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Impact {
     #[default]
     NotMeasured,
@@ -128,7 +129,6 @@ pub fn list() -> Vec<StartupItem> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
-    let impacts = impacts();
     let mut out = Vec::new();
     for (src, root, key) in [
         (Source::UserRun, HKEY_CURRENT_USER, RUN),
@@ -143,7 +143,7 @@ pub fn list() -> Vec<StartupItem> {
             }
             let command = expand_env(&reg_sz_data(&data));
             if !command.is_empty() {
-                out.push(item(src, &name, &command, &impacts));
+                out.push(item(src, &name, &command));
             }
         }
     }
@@ -160,7 +160,7 @@ pub fn list() -> Vec<StartupItem> {
             }
             let full = e.path().to_string_lossy().to_string();
             let target = if file.to_ascii_lowercase().ends_with(".lnk") { shortcut_target(&full).unwrap_or(full) } else { full };
-            let mut it = item(src, &file, &format!("\"{target}\""), &impacts);
+            let mut it = item(src, &file, &format!("\"{target}\""));
             if it.name == it.id || &*it.name == file_name(&target) {
                 it.name = arc(file.rsplit_once('.').map(|x| x.0).unwrap_or(&file));
             }
@@ -168,11 +168,13 @@ pub fn list() -> Vec<StartupItem> {
         }
     }
     store_apps(&mut out);
+    // Works here only with administrator rights; otherwise the sensor helper supplies the measurements.
+    rate(&mut out, &measured(None));
     out.sort_by(|a, b| crate::apps::cmp_names(&a.name, &b.name));
     out
 }
 
-fn item(source: Source, id: &str, command: &str, impacts: &HashMap<String, Impact>) -> StartupItem {
+fn item(source: Source, id: &str, command: &str) -> StartupItem {
     let path = program_of(command).map(|p| launched_program(&p, command).unwrap_or(p));
     let facts = path.as_deref().map(crate::names::file_facts).unwrap_or_default();
     // Script hosts all share one description; the entry's own name says more.
@@ -186,7 +188,6 @@ fn item(source: Source, id: &str, command: &str, impacts: &HashMap<String, Impac
         .and_then(|b| b.first().copied())
         .map(|b| b & 1 == 0)
         .unwrap_or(true);
-    let impact = path.as_deref().and_then(|p| impacts.get(&p.to_lowercase())).copied().unwrap_or_default();
     StartupItem {
         id: arc(id),
         name,
@@ -197,7 +198,7 @@ fn item(source: Source, id: &str, command: &str, impacts: &HashMap<String, Impac
         family: None,
         app_id: None,
         enabled,
-        impact: if enabled { impact } else { Impact::None },
+        impact: if enabled { Impact::NotMeasured } else { Impact::None },
     }
 }
 
@@ -316,11 +317,47 @@ fn launched_program(path: &str, command: &str) -> Option<String> {
     versions.pop().map(|p| p.to_string_lossy().into_owned())
 }
 
-/// CPU and disk use that Windows measured at the last sign-ins. The files are readable by administrators only.
-fn impacts() -> HashMap<String, Impact> {
+/// Fills in what Windows measured, for every entry that is on.
+pub fn rate(items: &mut [StartupItem], found: &HashMap<String, Impact>) {
+    if found.is_empty() {
+        return;
+    }
+    for i in items.iter_mut().filter(|i| i.enabled) {
+        let hit = match (&i.path, &i.family) {
+            (Some(p), _) => {
+                let p = p.to_lowercase();
+                // Programs that keep each version in its own folder may have been updated since.
+                found.get(&p).copied().or_else(|| {
+                    let (file, base) = (file_name(&p), parent_dir(parent_dir(&p)));
+                    let versioned = file_name(parent_dir(&p)).contains(|c: char| c.is_ascii_digit());
+                    let same = |k: &&String| file_name(k) == file && parent_dir(parent_dir(k)) == base;
+                    versioned.then(|| found.iter().filter(|(k, _)| same(k)).map(|(_, v)| *v).max()).flatten()
+                })
+            }
+            (None, Some(f)) => {
+                // "Name_publisher" is installed as "Name_version_architecture__publisher".
+                let f = f.to_lowercase();
+                let Some((name, publisher)) = f.rsplit_once('_') else { continue };
+                let (name, publisher) = (format!("\\windowsapps\\{name}_"), format!("__{publisher}\\"));
+                found.iter().filter(|(k, _)| k.contains(&name) && k.contains(&publisher)).map(|(_, v)| *v).max()
+            }
+            _ => None,
+        };
+        if let Some(v) = hit {
+            i.impact = v;
+        }
+    }
+}
+
+/// CPU and disk use that Windows measured at the last sign-ins, for one user or for all.
+/// The files are readable by administrators only.
+pub fn measured(user: Option<&str>) -> HashMap<String, Impact> {
     let mut out = HashMap::new();
     let dir = format!("{}\\WDI\\LogFiles\\StartupInfo", crate::util::system_dir());
     let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    if let Some(sid) = user {
+        files.retain(|f| f.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("{sid}_"))));
+    }
     files.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
     for f in files {
         if let Ok(raw) = std::fs::read(&f) {
@@ -338,14 +375,18 @@ fn decode_xml(raw: &[u8]) -> String {
     String::from_utf8_lossy(raw).into_owned()
 }
 
+/// A program that ran several times counts with all it used; a later sign-in replaces an earlier one.
 fn parse_startup_xml(xml: &str, out: &mut HashMap<String, Impact>) {
+    let mut sums: HashMap<String, (u64, u64)> = HashMap::new();
     for part in xml.split("<Process ").skip(1) {
         let Some(name) = part.split("Name=\"").nth(1).and_then(|s| s.split('"').next()) else { continue };
         let num = |tag: &str| -> u64 {
             part.split(&format!("<{tag}")).nth(1).and_then(|s| s.split('>').nth(1)).and_then(|s| s.split('<').next()).and_then(|s| s.trim().parse().ok()).unwrap_or(0)
         };
-        out.insert(name.to_lowercase(), Impact::from_use(num("CpuUsage"), num("DiskUsage")));
+        let s = sums.entry(name.to_lowercase()).or_default();
+        *s = (s.0 + num("CpuUsage"), s.1 + num("DiskUsage"));
     }
+    out.extend(sums.into_iter().map(|(k, (cpu, disk))| (k, Impact::from_use(cpu, disk))));
 }
 
 fn set_value(root: HKEY, key: &str, name: &str, ty: REG_VALUE_TYPE, data: &[u8]) -> windows::core::Result<()> {
@@ -356,6 +397,31 @@ fn set_value(root: HKEY, key: &str, name: &str, ty: REG_VALUE_TYPE, data: &[u8])
         let _ = RegCloseKey(k);
         r
     }
+}
+
+/// Adds a program to the user's own list, or takes it out.
+pub fn set_run(name: &str, command: Option<&str>) -> windows::core::Result<()> {
+    match command {
+        Some(c) => {
+            let data: Vec<u8> = crate::util::wide(c).iter().flat_map(|w| w.to_le_bytes()).collect();
+            set_value(HKEY_CURRENT_USER, RUN, name, REG_SZ, &data)?;
+            set_enabled(Source::UserRun, name, None, true)
+        }
+        None => unsafe {
+            let mut k = HKEY::default();
+            RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(RUN), None, KEY_SET_VALUE, &mut k).ok()?;
+            let r = RegDeleteValueW(k, &HSTRING::from(name));
+            let _ = RegCloseKey(k);
+            if r.0 == 2 { Ok(()) } else { r.ok() }
+        },
+    }
+}
+
+/// The command of an entry in the user's own list, unless it is switched off.
+pub fn run_command(name: &str) -> Option<String> {
+    let (root, key) = Source::UserRun.approval()?;
+    let on = reg_binary(root, key, name).and_then(|b| b.first().copied()).is_none_or(|b| b & 1 == 0);
+    crate::util::reg_string(HKEY_CURRENT_USER, RUN, name).filter(|_| on)
 }
 
 /// Turns an entry on or off. Machine-wide entries fail with "access denied" without elevation.
@@ -419,6 +485,67 @@ mod tests {
             &mut m,
         );
         assert_eq!((m["c:\\a.exe"], m["c:\\b.exe"], m["c:\\c.exe"]), (Impact::High, Impact::Medium, Impact::Low));
+    }
+
+    #[test]
+    fn measurements_find_their_entries() {
+        let entry = |path: Option<&str>, family: Option<&str>, enabled| StartupItem {
+            id: arc("x"),
+            name: arc("x"),
+            publisher: arc(""),
+            command: arc(""),
+            path: path.map(arc),
+            source: Source::UserRun,
+            family: family.map(arc),
+            app_id: None,
+            enabled,
+            impact: if enabled { Impact::NotMeasured } else { Impact::None },
+        };
+        let mut l = vec![
+            entry(Some("C:\\P\\A.exe"), None, true),
+            entry(Some("C:\\U\\Chat\\app-1.0.9\\Chat.exe"), None, true),
+            entry(None, Some("Maker.App_abc123"), true),
+            entry(Some("C:\\P\\A.exe"), None, false),
+            entry(Some("C:\\Other\\bin\\Chat.exe"), None, true),
+        ];
+        let found = [
+            ("c:\\p\\a.exe", Impact::Low),
+            ("c:\\u\\chat\\app-1.0.8\\chat.exe", Impact::High),
+            ("c:\\program files\\windowsapps\\maker.app_1.2_x64__abc123\\app.exe", Impact::Medium),
+        ];
+        rate(&mut l, &found.iter().map(|(k, v)| (k.to_string(), *v)).collect());
+        assert_eq!(l.iter().map(|i| i.impact).collect::<Vec<_>>(), [Impact::Low, Impact::High, Impact::Medium, Impact::None, Impact::NotMeasured]);
+    }
+
+    #[test]
+    fn repeated_starts_add_up() {
+        let one = "<Process Name=\"C:\\R.exe\"><DiskUsage Units=\"bytes\">0</DiskUsage><CpuUsage Units=\"us\">200000</CpuUsage></Process>";
+        let mut m = HashMap::new();
+        parse_startup_xml(&one.repeat(2), &mut m);
+        assert_eq!(m["c:\\r.exe"], Impact::Medium);
+        parse_startup_xml(one, &mut m);
+        assert_eq!(m["c:\\r.exe"], Impact::Low);
+    }
+
+    #[test]
+    fn own_entries_come_and_go() {
+        let name = format!("taskmgr-rs-test-{}", std::process::id());
+        assert_eq!(run_command(&name), None);
+        set_run(&name, Some("\"C:\\x.exe\" --tray")).unwrap();
+        assert_eq!(run_command(&name).as_deref(), Some("\"C:\\x.exe\" --tray"));
+        // Switched off on the Startup apps page.
+        set_enabled(Source::UserRun, &name, None, false).unwrap();
+        assert_eq!(run_command(&name), None);
+        set_run(&name, None).unwrap();
+        set_run(&name, None).unwrap();
+        assert_eq!(crate::util::reg_string(HKEY_CURRENT_USER, RUN, &name), None);
+        let (root, key) = Source::UserRun.approval().unwrap();
+        unsafe {
+            let mut k = HKEY::default();
+            RegOpenKeyExW(root, &HSTRING::from(key), None, KEY_SET_VALUE, &mut k).ok().unwrap();
+            let _ = RegDeleteValueW(k, &HSTRING::from(name.as_str()));
+            let _ = RegCloseKey(k);
+        }
     }
 
     #[test]

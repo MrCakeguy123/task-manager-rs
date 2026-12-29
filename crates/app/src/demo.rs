@@ -136,3 +136,25 @@ pub fn dress(s: &mut Snapshot, n: u64) {
     }
     s.services = Default::default();
 }
+
+/// A laptop's battery, in use or "charging".
+pub fn add_battery(s: &mut Snapshot, tick: u64, how: &str) {
+    use taskmgr_core::battery::{BatteryInfo, BatterySample};
+    let info = BatteryInfo { name: "Laptop battery".into(), chemistry: "Lithium-ion".into(), design_mwh: Some(76_000), full_mwh: Some(71_440), cycles: Some(48), ..Default::default() };
+    let charging = how == "charging";
+    let percent = how.parse().unwrap_or(62.0);
+    let sign = if charging { -2.6 } else { 1.0 };
+    s.batteries = vec![BatterySample {
+        index: 0,
+        info: Arc::new(info),
+        discharging: !charging,
+        charging,
+        plugged_in: charging,
+        percent,
+        remaining_mwh: Some((71_440.0 * percent / 100.0) as u32),
+        rate_w: Some(sign * if tick < 3 { -14.2 } else { -14.2 - 3.0 * (tick as f64 / 5.0).sin() - 1.2 * (tick as f64 / 1.7).sin() }),
+        voltage_v: Some(15.62),
+        seconds: Some(if charging { 2_580 } else { (percent * 181.0) as u64 }),
+        ..Default::default()
+    }];
+}

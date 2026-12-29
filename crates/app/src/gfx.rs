@@ -502,6 +502,126 @@ impl Canvas {
         }
     }
 
+    /// The area between `pts` and `base`, from `from` at its top to `to` at its bottom.
+    pub fn gradient_area(&self, pts: &[(f32, f32)], base: f32, from: Color, to: Color) {
+        if !self.draw || pts.len() < 2 {
+            return;
+        }
+        let top = pts.iter().map(|p| p.1).fold(base, f32::min);
+        let make = || -> Result<()> {
+            unsafe {
+                let g: ID2D1PathGeometry = self.gfx.factory.CreatePathGeometry()?.cast()?;
+                let s = g.Open()?;
+                s.BeginFigure(Vector2 { x: pts[0].0, y: base }, D2D1_FIGURE_BEGIN_FILLED);
+                s.AddLines(&pts.iter().map(|p| Vector2 { x: p.0, y: p.1 }).collect::<Vec<_>>());
+                s.AddLines(&[Vector2 { x: pts[pts.len() - 1].0, y: base }]);
+                s.EndFigure(D2D1_FIGURE_END_CLOSED);
+                s.Close()?;
+                let p = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { x: 0.0, y: top }, endPoint: Vector2 { x: 0.0, y: base } };
+                let b = self.ctx.CreateLinearGradientBrush(&p, None, &self.stops(from, to)?)?;
+                self.ctx.FillGeometry(&g, &b, None);
+                Ok(())
+            }
+        };
+        let _ = make();
+    }
+
+    pub fn polygon(&self, pts: &[(f32, f32)], c: Color) {
+        if !self.draw || pts.len() < 3 {
+            return;
+        }
+        let make = || -> Result<()> {
+            unsafe {
+                let g: ID2D1PathGeometry = self.gfx.factory.CreatePathGeometry()?.cast()?;
+                let s = g.Open()?;
+                s.BeginFigure(Vector2 { x: pts[0].0, y: pts[0].1 }, D2D1_FIGURE_BEGIN_FILLED);
+                s.AddLines(&pts[1..].iter().map(|p| Vector2 { x: p.0, y: p.1 }).collect::<Vec<_>>());
+                s.EndFigure(D2D1_FIGURE_END_CLOSED);
+                s.Close()?;
+                self.ctx.FillGeometry(&g, self.paint(c), None);
+                Ok(())
+            }
+        };
+        let _ = make();
+    }
+
+    /// Light that fades out towards `radius`.
+    pub fn glow(&self, at: (f32, f32), radius: f32, c: Color) {
+        if !self.draw || radius <= 0.0 {
+            return;
+        }
+        let center = Vector2 { x: at.0, y: at.1 };
+        let p = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center, gradientOriginOffset: Vector2::default(), radiusX: radius, radiusY: radius };
+        unsafe {
+            if let Ok(b) = self.stops(c, c.alpha(0.0)).and_then(|s| self.ctx.CreateRadialGradientBrush(&p, None, &s)) {
+                self.ctx.FillEllipse(&D2D1_ELLIPSE { point: center, radiusX: radius, radiusY: radius }, &b);
+            }
+        }
+    }
+
+    fn stops(&self, from: Color, to: Color) -> Result<ID2D1GradientStopCollection> {
+        let l = [D2D1_GRADIENT_STOP { position: 0.0, color: from.d2d() }, D2D1_GRADIENT_STOP { position: 1.0, color: to.d2d() }];
+        let target: &ID2D1RenderTarget = &self.ctx;
+        unsafe { target.CreateGradientStopCollection(&l, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) }
+    }
+
+    /// Part of a circle with round ends. Angles in radians, clockwise from the right.
+    pub fn arc(&self, at: (f32, f32), radius: f32, from: f32, to: f32, width: f32, c: Color) {
+        let n = ((to - from).abs() * radius / 3.0).ceil().clamp(2.0, 160.0) as usize;
+        let pts: Vec<_> = (0..=n).map(|k| from + (to - from) * k as f32 / n as f32).map(|a| (at.0 + radius * a.cos(), at.1 + radius * a.sin())).collect();
+        self.stroke(&pts, c, width);
+    }
+
+    fn stroke(&self, pts: &[(f32, f32)], c: Color, width: f32) {
+        if !self.draw || pts.len() < 2 {
+            return;
+        }
+        let make = || -> Result<()> {
+            unsafe {
+                let g: ID2D1PathGeometry = self.gfx.factory.CreatePathGeometry()?.cast()?;
+                let s = g.Open()?;
+                s.BeginFigure(Vector2 { x: pts[0].0, y: pts[0].1 }, D2D1_FIGURE_BEGIN_HOLLOW);
+                s.AddLines(&pts[1..].iter().map(|p| Vector2 { x: p.0, y: p.1 }).collect::<Vec<_>>());
+                s.EndFigure(D2D1_FIGURE_END_OPEN);
+                s.Close()?;
+                let props = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, ..Default::default() };
+                let f: ID2D1Factory = self.gfx.factory.cast()?;
+                self.ctx.DrawGeometry(&g, self.paint(c), width, &f.CreateStrokeStyle(&props, None)?);
+                Ok(())
+            }
+        };
+        let _ = make();
+    }
+
+    /// Everything until `unclip_round` stays inside a rounded rectangle.
+    pub fn clip_round(&self, r: Rect, radius: f32) {
+        if !self.draw {
+            return;
+        }
+        unsafe {
+            let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
+            let mask: Option<ID2D1Geometry> = self.gfx.factory.cast::<ID2D1Factory>().and_then(|f| f.CreateRoundedRectangleGeometry(&rr)).and_then(|g| g.cast()).ok();
+            let p = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: r.d2d(),
+                geometricMask: std::mem::ManuallyDrop::new(mask),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: windows_numerics::Matrix3x2::identity(),
+                opacity: 1.0,
+                ..Default::default()
+            };
+            self.ctx.PushLayer(&p, None);
+            drop(std::mem::ManuallyDrop::into_inner(p.geometricMask));
+        }
+        self.clips.set(self.clips.get() + 1);
+    }
+
+    pub fn unclip_round(&self) {
+        if self.draw {
+            unsafe { self.ctx.PopLayer() };
+            self.clips.set(self.clips.get() - 1);
+        }
+    }
+
     pub fn clip(&self, r: Rect) {
         if self.draw {
             unsafe { self.ctx.PushAxisAlignedClip(&self.snapped(r).d2d(), D2D1_ANTIALIAS_MODE_ALIASED) };

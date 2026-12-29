@@ -18,6 +18,11 @@ pub const INSTALL_FOLDER: &str = "Task Manager RS";
 pub const TASK_NAME: &str = "TaskManagerRS\\Sensors";
 pub const APP_EXE: &str = "TaskManager.exe";
 pub const HELPER_EXE: &str = "taskmgr-helper.exe";
+pub const WINDOW_CLASS: &str = "TaskManagerRsWindow";
+/// Asks the window to end the app, also when it would otherwise stay in the notification area.
+pub const QUIT_MESSAGE: u32 = 0x8005;
+/// Exit code when the rights came from somebody else's account.
+pub const OTHER_USER: u32 = 0xE000_0001;
 const OWN_KEY: &str = "SOFTWARE\\TaskManagerRS";
 const REPLACE_KEY: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\taskmgr.exe";
 
@@ -37,6 +42,10 @@ pub enum Op {
     Replace(bool),
     /// Brings the installed copies up to the build that asks for it.
     Update,
+    /// Ends the installed copies, so that setup can replace them.
+    Close,
+    /// Takes back everything the two switches did, before setup removes the files.
+    Remove,
 }
 
 fn onoff(b: bool) -> String {
@@ -79,6 +88,8 @@ impl Op {
             Op::Sensors(on) => v.extend(["sensors".into(), onoff(*on)]),
             Op::Replace(on) => v.extend(["replace".into(), onoff(*on)]),
             Op::Update => v.push("update".into()),
+            Op::Close => v.push("close".into()),
+            Op::Remove => v.push("remove".into()),
         }
         v
     }
@@ -115,6 +126,8 @@ impl Op {
             "sensors" => Op::Sensors(on(1)?),
             "replace" => Op::Replace(on(1)?),
             "update" => Op::Update,
+            "close" => Op::Close,
+            "remove" => Op::Remove,
             _ => return None,
         })
     }
@@ -146,7 +159,7 @@ impl Op {
             },
             Op::Startup(s, i, on) => crate::startup::set_enabled(*s, i, None, *on),
             // These install files, which only the helper itself does.
-            Op::Sensors(_) | Op::Replace(_) | Op::Update => Err(ERROR_INVALID_PARAMETER.to_hresult().into()),
+            Op::Sensors(_) | Op::Replace(_) | Op::Update | Op::Close | Op::Remove => Err(ERROR_INVALID_PARAMETER.to_hresult().into()),
         }
     }
 
@@ -198,7 +211,28 @@ fn quote(a: &str) -> String {
 
 /// Folder only administrators can write to, where the elevated parts live.
 pub fn install_dir() -> PathBuf {
-    PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_else(|| "C:\\Program Files".into())).join(INSTALL_FOLDER)
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    static BASE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    // Asked from Windows, because a user can change environment variables.
+    let find = || unsafe {
+        let Ok(p) = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None) else { return "C:\\Program Files".into() };
+        let s = p.to_string().unwrap_or_else(|_| "C:\\Program Files".into());
+        CoTaskMemFree(Some(p.0.cast()));
+        PathBuf::from(s)
+    };
+    BASE.get_or_init(find).join(INSTALL_FOLDER)
+}
+
+/// Whether the installed copy came from setup, which then also updates and removes it.
+pub fn set_up() -> bool {
+    install_dir().join("unins000.exe").exists()
+}
+
+/// Whether this program is that copy.
+pub fn runs_installed() -> bool {
+    let own = std::env::current_exe().ok().and_then(|e| std::fs::canonicalize(e.parent()?).ok());
+    set_up() && own.is_some() && own == std::fs::canonicalize(install_dir()).ok()
 }
 
 pub fn sensors_installed() -> bool {
@@ -219,6 +253,9 @@ pub fn mark_sensors(on: bool) -> windows::core::Result<()> {
 /// Whether an installed copy that is in use differs from the files next to this program.
 pub fn outdated() -> bool {
     let Some(own) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) else { return false };
+    if set_up() {
+        return false;
+    }
     let dir = install_dir();
     let replaced = replacement().is_some_and(|r| is_ours(&r));
     let helper = replaced || sensors_installed();
@@ -297,6 +334,8 @@ mod tests {
             Op::Sensors(true),
             Op::Replace(false),
             Op::Update,
+            Op::Close,
+            Op::Remove,
         ] {
             let args = split(&command_line(&op.to_args()));
             assert_eq!(Op::from_args(&args), Some(op));

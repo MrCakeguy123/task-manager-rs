@@ -10,13 +10,15 @@ use std::time::{Duration, Instant};
 
 use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor};
 use nvml_wrapper::Nvml;
-use windows::core::{Interface, PCSTR};
+use windows::core::{s, w, Interface, PCSTR};
 use windows::Wdk::Graphics::Direct3D::{
-    D3DKMTCloseAdapter, D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo, D3DKMT_ADAPTERADDRESS,
+    D3DKMTCloseAdapter, D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo, D3DKMT_ADAPTERADDRESS, D3DKMT_ADAPTERINFO,
+    D3DKMT_ADAPTERREGISTRYINFO, D3DKMT_ENUMADAPTERS3, D3DKMT_SEGMENTSIZEINFO,
     D3DKMT_ADAPTER_PERFDATA, D3DKMT_CLOSEADAPTER, D3DKMT_OPENADAPTERFROMLUID, D3DKMT_QUERYADAPTERINFO,
-    KMTQAITYPE_ADAPTERADDRESS, KMTQAITYPE_ADAPTERPERFDATA, KMTQUERYADAPTERINFOTYPE,
+    KMTQAITYPE_ADAPTERADDRESS, KMTQAITYPE_ADAPTERPERFDATA, KMTQAITYPE_ADAPTERREGISTRYINFO, KMTQAITYPE_ADAPTERTYPE,
+    KMTQAITYPE_GETSEGMENTSIZE, KMTQUERYADAPTERINFOTYPE,
 };
-use windows::Win32::Foundation::LUID;
+use windows::Win32::Foundation::{LUID, NTSTATUS};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Performance::PDH_HCOUNTER;
@@ -28,6 +30,8 @@ use crate::util::{arc, reg_string, Pdh, RegKey};
 pub struct GpuInfo {
     pub name: String,
     pub luid: i64,
+    /// A chip for AI work without any graphics.
+    pub npu: bool,
     pub dedicated_total: u64,
     pub shared_total: u64,
     pub driver_version: String,
@@ -231,8 +235,10 @@ impl GpuMonitor {
         if let Some(p) = &pdh {
             p.collect();
         }
-        let adapters = adapters();
-        let rest = Rest { may_sleep: adapters.len() > 1 && crate::util::is_laptop(), busy_at: None };
+        let mut adapters = adapters();
+        let cards = adapters.len();
+        adapters.extend(npus(&adapters));
+        let rest = Rest { may_sleep: cards > 1 && crate::util::is_laptop(), busy_at: None };
         Self { adapters, rest, nvml: None, no_nvml: false, pdh, engine, proc_ded, proc_shared, ded, shared, names: HashMap::new() }
     }
 
@@ -258,6 +264,7 @@ impl GpuMonitor {
         let mut engines: Vec<HashMap<u32, (Arc<str>, f64)>> = vec![HashMap::new(); self.adapters.len()];
         let mut mem = vec![(0u64, 0u64); self.adapters.len()];
         let names = &mut self.names;
+        let npu: Vec<bool> = self.adapters.iter().map(|a| a.info.npu).collect();
         if let Some(p) = self.pdh.as_mut() {
             p.collect();
             // A process can use one engine through several contexts, so sum per engine first.
@@ -270,7 +277,7 @@ impl GpuMonitor {
                     None => names.entry(i.kind.to_string()).or_insert_with(|| arc(&pretty_engine(i.kind))).clone(),
                 };
                 engines[a].entry(eng).or_insert_with(|| (label.clone(), 0.0)).1 += v.max(0.0);
-                if let (Some(pid), true) = (i.pid, v > 0.0) {
+                if let (Some(pid), true, false) = (i.pid, v > 0.0, npu[a]) {
                     use_.entry((pid, a as u8, eng)).or_insert_with(|| (label, 0.0)).1 += v;
                 }
             });
@@ -402,13 +409,14 @@ fn adapters() -> Vec<Adapter> {
             let kmt = if D3DKMTOpenAdapterFromLuid(&mut open).is_ok() { open.hAdapter } else { 0 };
             let addr = (kmt != 0).then(|| kmt_query::<D3DKMT_ADAPTERADDRESS>(kmt, KMTQAITYPE_ADAPTERADDRESS)).flatten();
             let name = crate::util::from_wide(&d.Description);
-            let (driver_version, driver_date) = driver_facts(&name);
+            let (driver_version, driver_date) = driver_facts(DISPLAY_CLASS, &name);
             let bus = addr.map(|a| a.BusNumber).unwrap_or(u32::MAX);
             out.push(Adapter {
                 kmt,
                 nvml: None,
                 info: Arc::new(GpuInfo {
                     luid,
+                    npu: false,
                     dedicated_total: d.DedicatedVideoMemory as u64,
                     shared_total: d.SharedSystemMemory as u64,
                     driver_version,
@@ -439,6 +447,58 @@ fn adapters() -> Vec<Adapter> {
     out
 }
 
+/// Chips for AI work. They have no graphics, so DXGI does not list them.
+fn npus(known: &[Adapter]) -> Vec<Adapter> {
+    /// `ComputeOnly` in D3DKMT_ADAPTERTYPE.
+    const COMPUTE_ONLY: u32 = 1 << 11;
+    let mut list = vec![D3DKMT_ADAPTERINFO::default(); 32];
+    let mut e = D3DKMT_ENUMADAPTERS3 { NumAdapters: list.len() as u32, pAdapters: list.as_mut_ptr(), ..Default::default() };
+    // Without this wish Windows leaves such chips out.
+    e.Filter.Value = 1;
+    // Looked up while running, so that a Windows without this function still starts the program.
+    let f = unsafe { LoadLibraryW(w!("gdi32.dll")).ok().and_then(|m| GetProcAddress(m, s!("D3DKMTEnumAdapters3"))) };
+    let Some(f) = f else { return Vec::new() };
+    let enumerate: unsafe extern "system" fn(*mut D3DKMT_ENUMADAPTERS3) -> NTSTATUS = unsafe { std::mem::transmute(f) };
+    if !unsafe { enumerate(&mut e) }.is_ok() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for a in list.iter().take(e.NumAdapters as usize) {
+        let kind: u32 = kmt_query(a.hAdapter, KMTQAITYPE_ADAPTERTYPE).unwrap_or(0);
+        let luid = luid_i64(a.AdapterLuid);
+        if kind & COMPUTE_ONLY == 0 || known.iter().any(|k| k.info.luid == luid) {
+            unsafe {
+                let _ = D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: a.hAdapter });
+            }
+            continue;
+        }
+        let name = kmt_query::<D3DKMT_ADAPTERREGISTRYINFO>(a.hAdapter, KMTQAITYPE_ADAPTERREGISTRYINFO).map(|r| crate::util::from_wide(&r.AdapterString)).unwrap_or_default();
+        // These chips often leave the name to their driver's entry.
+        let name = if name.is_empty() { first_device(COMPUTE_CLASS).unwrap_or_else(|| "Neural processor".into()) } else { name };
+        let size = kmt_query::<D3DKMT_SEGMENTSIZEINFO>(a.hAdapter, KMTQAITYPE_GETSEGMENTSIZE).unwrap_or_default();
+        let place = kmt_query::<D3DKMT_ADAPTERADDRESS>(a.hAdapter, KMTQAITYPE_ADAPTERADDRESS);
+        let (driver_version, driver_date) = driver_facts(COMPUTE_CLASS, &name);
+        out.push(Adapter {
+            kmt: a.hAdapter,
+            nvml: None,
+            info: Arc::new(GpuInfo {
+                name,
+                luid,
+                npu: true,
+                dedicated_total: size.DedicatedVideoMemorySize,
+                shared_total: size.SharedSystemMemorySize,
+                driver_version,
+                driver_date,
+                location: place.map(|a| format!("PCI bus {}, device {}, function {}", a.BusNumber, a.DeviceNumber, a.FunctionNumber)).unwrap_or_default(),
+                // Never matched with an NVIDIA card.
+                bus: u32::MAX,
+                ..Default::default()
+            }),
+        });
+    }
+    out
+}
+
 /// Whether entry `i` has no place on the PCI bus while a real card of the same name does.
 fn borrowed(cards: &[(String, u32)], i: usize) -> bool {
     let (name, bus) = &cards[i];
@@ -457,8 +517,18 @@ impl Drop for GpuMonitor {
     }
 }
 
-fn driver_facts(name: &str) -> (String, String) {
-    let class = "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
+const DISPLAY_CLASS: &str = "{4d36e968-e325-11ce-bfc1-08002be10318}";
+const COMPUTE_CLASS: &str = "{f01a9d53-3ff6-48d2-9f97-c8a7004be10c}";
+
+/// Name of the first device in a driver class.
+fn first_device(class: &str) -> Option<String> {
+    let class = format!("SYSTEM\\CurrentControlSet\\Control\\Class\\{class}");
+    let k = RegKey::open(HKEY_LOCAL_MACHINE, &class, Default::default())?;
+    k.subkeys().iter().find_map(|s| reg_string(HKEY_LOCAL_MACHINE, &format!("{class}\\{s}"), "DriverDesc"))
+}
+
+fn driver_facts(class: &str, name: &str) -> (String, String) {
+    let class = &format!("SYSTEM\\CurrentControlSet\\Control\\Class\\{class}");
     let Some(k) = RegKey::open(HKEY_LOCAL_MACHINE, class, Default::default()) else { return Default::default() };
     for sub in k.subkeys() {
         let path = format!("{class}\\{sub}");

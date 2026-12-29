@@ -30,6 +30,8 @@ fn main() {
                 Op::Sensors(on) => install::sensors(*on),
                 Op::Replace(on) => install::replace(*on),
                 Op::Update => install::update(),
+                Op::Close => install::close(),
+                Op::Remove => install::remove(),
                 other => other.perform(),
             };
             match r {

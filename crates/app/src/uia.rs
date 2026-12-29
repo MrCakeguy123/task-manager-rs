@@ -341,7 +341,7 @@ mod tests {
     use crate::gfx::rect;
 
     fn hit(id: u64, role: Role, name: &str, layer: u8) -> Hit {
-        Hit { id, r: rect(id as f32 * 10.0, 0.0, 10.0, 10.0), layer, role, name: name.into(), detail: String::new(), on: id == 2 }
+        Hit { id, r: rect(id as f32 * 10.0, 0.0, 10.0, 10.0), layer, role, name: name.into(), detail: String::new(), on: id == 2, reach: None }
     }
 
     #[test]

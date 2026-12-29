@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "taskmgr-app"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -331,7 +331,7 @@ dependencies = [
 
 [[package]]
 name = "taskmgr-core"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "nvml-wrapper",
@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "taskmgr-helper"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "pawnio-rs",
@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "taskmgr-probe"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "taskmgr-core",
 ]

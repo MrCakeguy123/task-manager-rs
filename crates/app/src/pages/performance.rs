@@ -22,6 +22,8 @@ pub enum Which {
     Disk(u32),
     Net(u64),
     Gpu(i64),
+    Npu(i64),
+    Battery(u32),
 }
 
 #[derive(Default)]
@@ -29,6 +31,7 @@ pub struct State {
     which: Which,
     /// Engines chosen for the four GPU graphs.
     pub engines: HashMap<usize, String>,
+    pub battery: super::battery::State,
 }
 
 impl State {
@@ -44,7 +47,9 @@ fn entries(s: &Snapshot) -> Vec<Which> {
     // Connected adapters first; virtual and unplugged ones follow the GPUs.
     let main = |n: &&taskmgr_core::network::NetSample| n.up && n.kind != NetKind::Virtual;
     v.extend(s.nets.iter().filter(main).map(|n| Which::Net(n.luid)));
+    v.extend(s.npus.iter().map(|g| Which::Npu(g.info.luid)));
     v.extend(s.gpus.iter().map(|g| Which::Gpu(g.info.luid)));
+    v.extend(s.batteries.iter().map(|b| Which::Battery(b.index)));
     v.extend(s.nets.iter().filter(|n| !main(n)).map(|n| Which::Net(n.luid)));
     v
 }
@@ -55,7 +60,8 @@ fn color(t: &Theme, w: Which) -> Color {
         Which::Memory => Res::Memory,
         Which::Disk(_) => Res::Disk,
         Which::Net(_) => Res::Network,
-        Which::Gpu(_) => Res::Gpu,
+        Which::Gpu(_) | Which::Npu(_) => Res::Gpu,
+        Which::Battery(_) => Res::Battery,
     })
 }
 
@@ -87,6 +93,15 @@ fn summary(s: &Snapshot, set: &Settings, w: Which) -> (String, Vec<String>) {
         Which::Gpu(l) => {
             let Some((i, g)) = s.gpus.iter().enumerate().find(|(_, g)| g.info.luid == l) else { return Default::default() };
             (format!("GPU {i}"), vec![g.info.name.clone(), format!("{}{}", fmt::pct_head(g.load), deg(g.temp_c))])
+        }
+        Which::Npu(l) => {
+            let Some((i, g)) = s.npus.iter().enumerate().find(|(_, g)| g.info.luid == l) else { return Default::default() };
+            (format!("NPU {i}"), vec![g.info.name.clone(), format!("{}{}", fmt::pct_head(g.load), deg(g.temp_c))])
+        }
+        Which::Battery(i) => {
+            let Some(b) = s.batteries.iter().find(|b| b.index == i) else { return Default::default() };
+            let watts = b.rate_w.filter(|w| *w != 0.0).map(|w| format!("  {:.1} W", w.abs())).unwrap_or_default();
+            (super::battery::name(s, b), vec![b.state().into(), format!("{:.0}%{watts}", b.percent)])
         }
     }
 }
@@ -127,13 +142,15 @@ pub fn show(app: &mut App, ui: &mut Ui, sheet: Rect) {
         Which::Memory => memory(app, ui, detail, &s),
         Which::Disk(i) => disk(app, ui, detail, &s, i),
         Which::Net(l) => net(app, ui, detail, &s, l),
-        Which::Gpu(l) => gpu(app, ui, detail, &s, l),
+        Which::Gpu(l) | Which::Npu(l) => gpu(app, ui, detail, &s, l),
+        Which::Battery(i) => super::battery::show(app, ui, detail, &s, i),
     }
 }
 
-fn more_menu(app: &App) -> Vec<Item> {
+pub fn more_menu(app: &App) -> Vec<Item> {
     vec![
         Item::new("Copy", Action::CopyReport).icon(icon::COPY).keys("Ctrl+C"),
+        Item::new("Small view", Action::Mini(!app.set.mini.on)).check(app.set.mini.on),
         Item::new("Resource Monitor", Action::OpenProgram("resmon.exe", "")).icon(icon::GRAPH),
         Item::line(),
         Item::submenu("Update speed", Speed::ALL.iter().map(|v| Item::new(v.label(), Action::SetSpeed(*v)).radio(app.set.speed == *v)).collect()),
@@ -160,7 +177,8 @@ fn sidebar(app: &mut App, ui: &mut Ui, r: Rect, s: &Snapshot, list: &[Which], se
                 Which::Memory => 2,
                 Which::Disk(i) => 100 + *i as u64,
                 Which::Net(l) => sub(3, *l),
-                Which::Gpu(l) => sub(4, *l as u64),
+                Which::Gpu(l) | Which::Npu(l) => sub(4, *l as u64),
+                Which::Battery(i) => sub(5, *i as u64),
             });
             let on = *w == sel;
             let resp = ui.hit_on(bid, b, Role::Tab, &format!("{name} {}", lines.join(" ")), on);
@@ -207,7 +225,8 @@ fn thumbnail(ui: &mut Ui, r: Rect, live: &Live, w: Which, s: &Snapshot) {
             Some(n) => (vec![plain(&n.recv, true), Line { dashed: true, ..plain(&n.send, false) }], fmt::nice_bits(n.recv.max().max(n.send.max()))),
             None => (vec![], 1.0),
         },
-        Which::Gpu(l) => (vec![plain(live.gpus.get(&l).map(|g| &g.load).unwrap_or(&empty), true)], 100.0),
+        Which::Battery(i) => (vec![plain(live.batteries.get(&i).map(|b| &b.charge).unwrap_or(&empty), true)], 100.0),
+        Which::Gpu(l) | Which::Npu(l) => (vec![plain(live.gpus.get(&l).map(|g| &g.load).unwrap_or(&empty), true)], 100.0),
     };
     let off = matches!(w, Which::Net(l) if s.nets.iter().any(|n| n.luid == l && !n.up));
     if off {
@@ -220,7 +239,7 @@ fn thumbnail(ui: &mut Ui, r: Rect, live: &Live, w: Which, s: &Snapshot) {
 // ------------------------------------------------------------- detail parts
 
 /// Large title on the left, device name on the right. Returns the rest of the area.
-fn heading(ui: &mut Ui, r: Rect, title: &str, name: &str) -> Rect {
+pub fn heading(ui: &mut Ui, r: Rect, title: &str, name: &str) -> Rect {
     let t = ui.t;
     let tw = ui.c.text_width(title, RES_TITLE);
     ui.c.text(title, rect(r.x, r.y + 9.0, r.w, 40.0), RES_TITLE, t.text, Align::Left);
@@ -289,19 +308,19 @@ fn split(r: Rect, stats_h: f32) -> (Rect, Rect) {
     (rect(r.x, r.y, r.w, h), rect(r.x, r.y + h, r.w, r.h - h))
 }
 
-fn chart<'a>(app: &App, lines: Vec<Line<'a>>, max: f64, edge: Color, value: &'a dyn Fn(f64) -> String) -> Chart<'a> {
+pub fn chart<'a>(app: &App, lines: Vec<Line<'a>>, max: f64, edge: Color, value: &'a dyn Fn(f64) -> String) -> Chart<'a> {
     Chart { lines, max, edge, rows: 10, cols: 20, ticks: app.live.ticks, step_s: app.set.speed.step_s(), value }
 }
 
 /// Graph with its four corner labels. `r` includes the labels.
-fn graph(ui: &mut Ui, r: Rect, gid: u64, c: &Chart, title: &str, top: &str, span: &str, zero: &str) {
+pub fn graph(ui: &mut Ui, r: Rect, gid: u64, c: &Chart, title: &str, top: &str, span: &str, zero: &str) {
     corners(ui, rect(r.x, r.y, r.w, 16.0), title, top);
     let g = rect(r.x, r.y + 18.0, r.w, (r.h - 36.0).max(20.0));
     c.show(ui, gid, g, title);
     corners(ui, rect(r.x, g.bottom() + 2.0, r.w, 16.0), span, zero);
 }
 
-fn context(app: &mut App, ui: &mut Ui, r: Rect, items: Vec<Item>) {
+pub fn context(app: &mut App, ui: &mut Ui, r: Rect, items: Vec<Item>) {
     if ui.ev == Event::Up(crate::ui::Btn::Right) && r.contains(ui.mouse) {
         app.menu(items, ui.mouse);
     }
@@ -627,13 +646,14 @@ fn net(app: &mut App, ui: &mut Ui, r: Rect, s: &Snapshot, luid: u64) {
 // --------------------------------------------------------------------- GPU
 
 fn gpu(app: &mut App, ui: &mut Ui, r: Rect, s: &Snapshot, luid: i64) {
-    let Some(g) = s.gpus.iter().find(|g| g.info.luid == luid) else { return };
+    let (kind, list) = if s.npus.iter().any(|g| g.info.luid == luid) { ("NPU", &s.npus) } else { ("GPU", &s.gpus) };
+    let Some(g) = list.iter().find(|g| g.info.luid == luid) else { return };
     let empty = Default::default();
     let live = app.live.gpus.get(&luid).unwrap_or(&empty);
     let t = ui.t;
     let c = t.res(Res::Gpu);
-    let index = s.gpus.iter().position(|g| g.info.luid == luid).unwrap_or(0);
-    let body = heading(ui, r, &format!("GPU {index}"), &g.info.name);
+    let index = list.iter().position(|g| g.info.luid == luid).unwrap_or(0);
+    let body = heading(ui, r, &format!("{kind} {index}"), &g.info.name);
     let (top, low) = split(body, 186.0);
     let (engines, memory) = split(top, (top.h * 0.36).clamp(120.0, 180.0));
     let none = Ring::default();
@@ -642,7 +662,7 @@ fn gpu(app: &mut App, ui: &mut Ui, r: Rect, s: &Snapshot, luid: i64) {
     let pick: Vec<_> = (0..g.engines.len().min(4))
         .map(|i| app.performance.engines.get(&i).and_then(|n| g.engines.iter().find(|e| &*e.name == n)).unwrap_or(&g.engines[i]))
         .collect();
-    let cell_w = (engines.w - 8.0) / 2.0;
+    let cell_w = if pick.len() == 1 { engines.w } else { (engines.w - 8.0) / 2.0 };
     let rows = pick.len().div_ceil(2).max(1);
     let cell_h = (engines.h - 6.0) / rows as f32;
     for (k, e) in pick.iter().enumerate() {
@@ -668,23 +688,33 @@ fn gpu(app: &mut App, ui: &mut Ui, r: Rect, s: &Snapshot, luid: i64) {
         ch.show(ui, sub(id("gpu-engine"), k as u64), b.from_top(18.0), &e.name);
     }
     let gb = |v: f64| fmt::gb(v as u64);
-    let half = memory.h / 2.0;
-    for (k, (name, ring, max)) in [("Dedicated GPU memory usage", &live.dedicated, g.info.dedicated_total), ("Shared GPU memory usage", &live.shared, g.info.shared_total)].into_iter().enumerate() {
+    // AI chips usually have no memory of their own.
+    let own = g.info.dedicated_total > 0 || !g.info.npu;
+    let half = if own { memory.h / 2.0 } else { memory.h };
+    for (k, (name, ring, max)) in [(format!("Dedicated {kind} memory usage"), &live.dedicated, g.info.dedicated_total), (format!("Shared {kind} memory usage"), &live.shared, g.info.shared_total)].into_iter().skip(!own as usize).enumerate() {
         let b = rect(memory.x, memory.y + k as f32 * half, memory.w, half - 6.0);
-        corners(ui, rect(b.x, b.y, b.w, 16.0), name, &fmt::gb(max));
+        corners(ui, rect(b.x, b.y, b.w, 16.0), &name, &fmt::gb(max));
         let mut ch = chart(app, vec![Line { data: ring, color: c, fill: true, dashed: false, name: "In use" }], max.max(1) as f64, c, &gb);
         ch.rows = 4;
-        ch.show(ui, sub(id("gpu-mem"), k as u64), b.from_top(18.0), name);
+        ch.show(ui, sub(id("gpu-mem"), k as u64), b.from_top(18.0), &name);
     }
     let f = app.set.fahrenheit;
     let low = low.from_top(6.0);
     let na = || "–".to_string();
     let both = |a: u64, b: u64| format!("{:.1}/{}", a as f64 / 1073741824.0, fmt::gb(b));
+    let names = [format!("Dedicated {kind} memory"), format!("{kind} Memory"), format!("Shared {kind} memory"), format!("{kind} Temperature")];
     let mut stat_rows = vec![
-        vec![("Utilization", fmt::pct_head(g.load), None), ("Dedicated GPU memory", both(g.dedicated, g.info.dedicated_total), None)],
-        vec![("GPU Memory", both(g.dedicated + g.shared, g.info.dedicated_total + g.info.shared_total), None), ("Shared GPU memory", both(g.shared, g.info.shared_total), None)],
-        vec![("GPU Temperature", g.temp_c.map(|v| fmt::temp(v, f)).unwrap_or_else(na), None)],
+        vec![("Utilization", fmt::pct_head(g.load), None), (names[0].as_str(), both(g.dedicated, g.info.dedicated_total), None)],
+        vec![(names[1].as_str(), both(g.dedicated + g.shared, g.info.dedicated_total + g.info.shared_total), None), (names[2].as_str(), both(g.shared, g.info.shared_total), None)],
+        vec![(names[3].as_str(), g.temp_c.map(|v| fmt::temp(v, f)).unwrap_or_else(na), None)],
     ];
+    if !own {
+        stat_rows[0].truncate(1);
+        stat_rows[1].remove(0);
+    }
+    if g.info.npu && g.temp_c.is_none() {
+        stat_rows[2].clear();
+    }
     if let Some(w) = g.power_w {
         stat_rows[2].push(("Power", g.power_limit_w.map(|l| format!("{w:.0} of {l:.0} W")).unwrap_or_else(|| format!("{w:.0} W")), None));
     }
@@ -703,7 +733,9 @@ fn gpu(app: &mut App, ui: &mut Ui, r: Rect, s: &Snapshot, luid: i64) {
     }
     list.push(("Driver version:", g.info.driver_version.clone()));
     list.push(("Driver date:", us_date(&g.info.driver_date)));
-    list.push(("DirectX version:", g.info.directx.clone()));
+    if !g.info.directx.is_empty() {
+        list.push(("DirectX version:", g.info.directx.clone()));
+    }
     list.push(("Physical location:", g.info.location.clone()));
     let fx = x.max(low.x + 330.0);
     facts(ui, fx, low.y, low.right() - fx, &list);

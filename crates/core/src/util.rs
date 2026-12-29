@@ -309,6 +309,30 @@ impl Pdh {
     }
 }
 
+/// Writes a text value below HKEY_CURRENT_USER unless it is already there.
+pub fn set_user_string(key: &str, name: &str, value: &str) -> windows::core::Result<()> {
+    use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
+    if reg_string(HKEY_CURRENT_USER, key, name).as_deref() == Some(value) {
+        return Ok(());
+    }
+    let data = wide(value);
+    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &windows::core::HSTRING::from(key), &windows::core::HSTRING::from(name), REG_SZ.0, Some(data.as_ptr().cast()), data.len() as u32 * 2) }.ok()
+}
+
+/// A name that nobody can guess.
+pub fn random_name() -> Option<String> {
+    use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+    let mut b = [0u8; 12];
+    unsafe { BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.is_ok().then(|| b.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// SHA-256 as lowercase hex, computed by Windows.
+pub fn sha256(data: &[u8]) -> Option<String> {
+    use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
+    let mut out = [0u8; 32];
+    unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut out) }.is_ok().then(|| out.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// Whether this PC has a lid and a battery.
 pub fn is_laptop() -> bool {
     use windows::Win32::System::Power::{GetPwrCapabilities, SYSTEM_POWER_CAPABILITIES};

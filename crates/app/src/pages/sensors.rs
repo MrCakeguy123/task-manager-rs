@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 
-use taskmgr_core::helper::BoardKind;
 use taskmgr_core::sensors::{collect, Sensor, Unit};
 use taskmgr_core::system::Snapshot;
 
@@ -38,6 +37,11 @@ fn show_value(v: f64, u: Unit, set: &Settings) -> String {
         Unit::Percent => format!("{v:.0}%"),
         Unit::MHz => format!("{} MHz", fmt::grouped(v, 0)),
     }
+}
+
+/// The name the user gave, or the sensor's own.
+fn label<'a>(set: &'a Settings, s: &'a Sensor) -> &'a str {
+    set.sensor_names.get(&sensor_key(s)).map(String::as_str).unwrap_or(&s.name)
 }
 
 /// Warm colours only where a reading deserves attention.
@@ -84,7 +88,7 @@ impl Source for List<'_> {
         match (&self.rows[row], col) {
             (Line::Device(d), "name") => (*d).into(),
             (Line::Device(_), _) => "".into(),
-            (Line::Reading(s), "name") => (&*s.name).into(),
+            (Line::Reading(s), "name") => label(self.set, s).into(),
             (Line::Reading(s), "unit") => s.unit.title().into(),
             (Line::Reading(s), "source") => s.source.into(),
             _ => self.value(row, col).map(|(v, u)| show_value(v, u, self.set)).unwrap_or_default().into(),
@@ -92,7 +96,7 @@ impl Source for List<'_> {
     }
     fn heat(&self, row: usize, col: &str) -> usize {
         // Wear and fan speed are not load, so they stay calm.
-        if matches!(&self.rows[row], Line::Reading(s) if matches!(&*s.name, "Life used" | "Fan")) {
+        if matches!(&self.rows[row], Line::Reading(s) if matches!(&*s.name, "Life used" | "Fan" | "Charge" | "Health")) {
             return 0;
         }
         self.value(row, col).map(|(v, u)| heat(v, u)).unwrap_or(0)
@@ -136,6 +140,7 @@ pub fn show(app: &mut App, ui: &mut Ui, sheet: Rect) {
             vec![
                 Item::new("Show temperatures in Fahrenheit", Action::Fahrenheit(!f)).check(f),
                 Item::new("Reset lowest and highest", Action::ResetRanges).icon(icon::RESET),
+                Item::new("Show hidden sensors", Action::ShowSensors).when(!app.set.hidden_sensors.is_empty()),
                 Item::line(),
                 Item::new("CPU and motherboard sensors", Action::Sensors(!app.helper.sensors)).check(app.helper.sensors),
             ],
@@ -153,7 +158,11 @@ pub fn show(app: &mut App, ui: &mut Ui, sheet: Rect) {
         _ => "",
     };
     let list = cards(&s, &app.live, drives);
-    let fans: Vec<(&str, f64)> = s.helper.iter().flat_map(|h| &h.board).filter(|b| b.kind == BoardKind::Fan).map(|b| (b.name.as_str(), b.value)).collect();
+    let set = app.set.clone();
+    let mut all = collect(&s);
+    all.retain(|x| set.hidden_sensors.is_empty() || !set.hidden_sensors.contains(&sensor_key(x)));
+    // The fans of the mainboard; those of a graphics card belong to its card.
+    let fans: Vec<(&str, f64)> = all.iter().filter(|x| x.unit == Unit::Rpm && x.source == "PawnIO").map(|x| (label(&set, x), x.value)).collect();
     let count = list.len() + !fans.is_empty() as usize;
     let (gap, left) = (10.0, area.x + 15.0);
     let width = area.w - 32.0;
@@ -227,12 +236,11 @@ pub fn show(app: &mut App, ui: &mut Ui, sheet: Rect) {
             area = area.from_top(20.0);
         }
     }
-    let all = collect(&s);
     let search = app.search.clone();
     let mut rows = Vec::new();
     let mut lines = Vec::new();
     let mut device = "";
-    for x in all.iter().filter(|x| matches(&search, &[&x.device, &x.name, x.unit.title()])) {
+    for x in all.iter().filter(|x| matches(&search, &[&x.device, label(&set, x), x.unit.title()])) {
         if &*x.device != device {
             device = &x.device;
             rows.push(Row { id: sub(id("sensor-device"), id(device)), group: true, depth: 0, expand: None });
@@ -241,15 +249,28 @@ pub fn show(app: &mut App, ui: &mut Ui, sheet: Rect) {
         rows.push(Row { id: id(&sensor_key(x)), group: false, depth: 0, expand: None });
         lines.push(Line::Reading(x));
     }
-    let set = app.set.clone();
     let src = List { rows: lines, live: &app.live, set: &set };
     let table = Table { id: id("sensors"), cols: COLS, style: Style::Tiles, multi: false, header_h: 30.0 };
     // Devices keep their order, so sorting is not offered here.
     app.sensors.view.cfg.sort = Some((String::new(), false));
-    table.show(ui, area, &mut app.sensors.view, &rows, &src);
+    let out = table.show(ui, area, &mut app.sensors.view, &rows, &src);
     app.sensors.view.cfg.sort = Some((String::new(), false));
     if rows.is_empty() {
         super::empty(app, ui, area, "No sensors");
+    }
+    if let Some((r, pos)) = out.menu {
+        if let Some(x) = all.iter().find(|x| id(&sensor_key(x)) == r) {
+            let key = sensor_key(x);
+            app.menu(
+                vec![
+                    Item::new("Rename", Action::AskRename(key.clone(), x.name.to_string())).icon(icon::RENAME),
+                    Item::new("Hide", Action::HideSensor(key)).icon(icon::HIDE),
+                    Item::line(),
+                    Item::new("Copy", Action::CopyText(format!("{}\t{}", label(&set, x), show_value(x.value, x.unit, &set)))).icon(icon::COPY),
+                ],
+                pos,
+            );
+        }
     }
 }
 

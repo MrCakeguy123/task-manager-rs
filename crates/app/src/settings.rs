@@ -1,6 +1,6 @@
 //! Preferences, saved as JSON next to the recorded history.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -75,6 +75,70 @@ pub enum CpuGraph {
     Logical,
 }
 
+/// Limits in degrees Celsius; `None` turns an alert off.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlertLimits {
+    pub cpu: Option<u32>,
+    pub gpu: Option<u32>,
+    pub drive: Option<u32>,
+    pub fans: bool,
+}
+
+impl Default for AlertLimits {
+    fn default() -> Self {
+        Self { cpu: Some(95), gpu: Some(90), drive: Some(70), fans: true }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MiniRow {
+    Cpu,
+    Gpu,
+    Memory,
+    Disk,
+    Network,
+    Battery,
+}
+
+impl MiniRow {
+    pub const ALL: [MiniRow; 6] = [MiniRow::Cpu, MiniRow::Gpu, MiniRow::Memory, MiniRow::Disk, MiniRow::Network, MiniRow::Battery];
+    pub fn label(self) -> &'static str {
+        match self {
+            MiniRow::Cpu => "CPU",
+            MiniRow::Gpu => "GPU",
+            MiniRow::Memory => "Memory",
+            MiniRow::Disk => "Disk",
+            MiniRow::Network => "Network",
+            MiniRow::Battery => "Battery",
+        }
+    }
+}
+
+/// The small view above other windows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MiniView {
+    pub on: bool,
+    /// Left and top in real pixels.
+    pub place: Option<[i32; 2]>,
+    /// Of the background, in percent.
+    pub opacity: u32,
+    /// Clicks go to the window below.
+    pub through: bool,
+    pub rows: Vec<MiniRow>,
+}
+
+impl MiniView {
+    pub const OPACITIES: [u32; 5] = [100, 85, 70, 40, 0];
+}
+
+impl Default for MiniView {
+    fn default() -> Self {
+        Self { on: false, place: None, opacity: 85, through: false, rows: vec![MiniRow::Cpu, MiniRow::Gpu, MiniRow::Memory] }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -95,6 +159,14 @@ pub struct Settings {
     pub nav_open: bool,
     pub cpu_graph: CpuGraph,
     pub show_kernel: bool,
+    pub alerts: AlertLimits,
+    pub mini: MiniView,
+    /// Names the user gave to sensors.
+    pub sensor_names: BTreeMap<String, String>,
+    pub hidden_sensors: BTreeSet<String>,
+    pub check_updates: bool,
+    /// When GitHub was last asked, in seconds since 1970.
+    pub checked_at: i64,
     pub tables: BTreeMap<String, TableCfg>,
     /// Left, top, width, height in real pixels.
     pub window: Option<[i32; 4]>,
@@ -119,6 +191,12 @@ impl Default for Settings {
             nav_open: false,
             cpu_graph: CpuGraph::Overall,
             show_kernel: false,
+            alerts: AlertLimits::default(),
+            mini: MiniView::default(),
+            sensor_names: BTreeMap::new(),
+            hidden_sensors: BTreeSet::new(),
+            check_updates: true,
+            checked_at: 0,
             tables: BTreeMap::new(),
             window: None,
             maximized: false,

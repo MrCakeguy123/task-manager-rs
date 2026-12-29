@@ -32,6 +32,10 @@ pub struct Options {
     pub sample_history: bool,
     /// Invented programs and readings, for pictures that show nobody's PC.
     pub demo: bool,
+    /// Adds an invented laptop battery: "charging", or its charge in percent.
+    pub battery: Option<String>,
+    /// Draws the small view instead of the window.
+    pub mini: bool,
 }
 
 pub struct Stage {
@@ -43,6 +47,7 @@ pub struct Stage {
     mouse: (f32, f32),
     menu: Option<(Panel, (f32, f32))>,
     demo: bool,
+    battery: Option<String>,
     ticks: u64,
     pub collector: Collector,
 }
@@ -68,14 +73,17 @@ impl Stage {
         };
         let mut mem = Memory::default();
         mem.motion = false;
-        Ok(Self { app, canvas, theme: Theme::load(dark), mem, icons: Icons::new(|| {}), mouse: (-1.0, -1.0), menu: None, demo: o.demo, ticks: 0, collector: Collector::new() })
+        Ok(Self { app, canvas, theme: Theme::load(dark), mem, icons: Icons::new(|| {}), mouse: (-1.0, -1.0), menu: None, demo: o.demo, battery: o.battery.clone(), ticks: 0, collector: Collector::new() })
     }
 
     pub fn tick(&mut self) {
         let mut s = self.collector.sample();
+        self.ticks += 1;
         if self.demo {
-            self.ticks += 1;
             crate::demo::dress(&mut s, self.ticks);
+        }
+        if let Some(b) = &self.battery {
+            crate::demo::add_battery(&mut s, self.ticks, b);
         }
         let s = Arc::new(s);
         if let Some(mut h) = self.app.history.as_ref().and_then(|h| h.write().ok()) {
@@ -150,10 +158,10 @@ impl Stage {
                     self.event(if cmd == "double" { Event::Double } else { Event::Down(b) }, mods)?;
                     self.event(Event::Up(b), mods)?;
                 }
-                // Clicks a widget by its accessible name.
+                // Clicks a widget by its accessible name, or by how that name starts.
                 "press" => {
                     self.pass(Event::Move, none, false)?;
-                    let h = self.mem.hits.iter().rev().find(|h| h.name.eq_ignore_ascii_case(arg)).cloned().ok_or_else(|| anyhow::anyhow!("nothing is called '{arg}'"))?;
+                    let h = self.mem.hits.iter().rev().find(|h| h.name.eq_ignore_ascii_case(arg)).or_else(|| self.mem.hits.iter().find(|h| h.name.starts_with(arg))).cloned().ok_or_else(|| anyhow::anyhow!("nothing is called '{arg}'"))?;
                     self.mouse = (h.r.cx(), h.r.cy());
                     self.event(Event::Down(Btn::Left), none)?;
                     self.event(Event::Up(Btn::Left), none)?;
@@ -225,6 +233,18 @@ impl Stage {
         Ok(())
     }
 
+    fn shot_mini(&mut self, out: &Path, scale: f32) -> anyhow::Result<()> {
+        let Some(s) = &self.app.snap else { return Ok(()) };
+        let rows = crate::mini::rows(s, &self.app.set);
+        let (w, h) = crate::mini::size(rows.len());
+        let mut c = Canvas::offscreen(Gfx::new()?, (w * scale).ceil() as u32, (h * scale).ceil() as u32, scale)?;
+        c.begin()?;
+        crate::mini::draw(&c, &Theme::load(true), &rows, self.app.set.mini.opacity as f32 / 100.0);
+        c.end()?;
+        c.save_png(out)?;
+        Ok(())
+    }
+
     pub fn shot(&mut self, out: &Path) -> anyhow::Result<()> {
         // Draw once so every icon is asked for, then again when they have arrived.
         self.pass(Event::Move, Mods::default(), true)?;
@@ -272,6 +292,9 @@ pub fn run(o: &Options) -> anyhow::Result<()> {
     std::thread::sleep(Duration::from_millis(if o.page == Some(Page::Startup) { 900 } else { 60 }));
     s.app.poll();
     s.run(&o.script)?;
+    if o.mini {
+        return s.shot_mini(&o.out, o.scale);
+    }
     s.shot(&o.out)
 }
 
@@ -316,7 +339,7 @@ mod tests {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
         let dir = std::env::temp_dir().join(format!("taskmgr-rs-ui-{name}-{}", std::process::id()));
-        let o = Options { out: PathBuf::new(), page: Some(page), size, scale, look: Look::Dark, warm: 2, script: String::new(), dir, inactive: false, sample_history: true, demo: false };
+        let o = Options { out: PathBuf::new(), page: Some(page), size, scale, look: Look::Dark, warm: 2, script: String::new(), dir, inactive: false, sample_history: true, demo: false, battery: Some("62".into()), mini: false };
         let mut s = Stage::new(&o).unwrap();
         for _ in 0..2 {
             std::thread::sleep(Duration::from_millis(120));
@@ -456,6 +479,70 @@ mod tests {
         assert!(s.app.details.view.sel.len() > 50);
         s.run("press More options; choose Select columns; press Publisher; press Done").unwrap();
         assert!(s.app.details.view.cfg.is_shown(crate::pages::details::COLS, "publisher"));
+    }
+
+    #[test]
+    fn sensors_can_be_renamed_and_hidden() {
+        let mut s = stage("rename", Page::Sensors, (1200, 900), 1.0);
+        let snap = s.app.snap.clone().unwrap();
+        let x = taskmgr_core::sensors::collect(&snap).into_iter().find(|x| &*x.name == "Charge").unwrap();
+        let key = crate::live::sensor_key(&x);
+        s.app.act(Action::AskRename(key.clone(), "Charge".into()));
+        s.run("expect Rename sensor; key ctrl+A; type Main battery; key Enter; expect Main battery").unwrap();
+        assert_eq!(s.app.set.sensor_names[&key], "Main battery");
+        // An empty name brings the sensor's own back.
+        s.app.act(Action::AskRename(key.clone(), "Charge".into()));
+        s.run("press Name; key ctrl+A; key Delete; press Rename").unwrap();
+        assert!(s.app.dialog.is_none() && s.app.set.sensor_names.is_empty());
+        s.app.act(Action::HideSensor(key));
+        s.run("absent Charge; press More options; choose Show hidden sensors; expect Charge").unwrap();
+    }
+
+    #[test]
+    fn settings_are_reachable_by_keyboard() {
+        let mut s = stage("keys", Page::Settings, (1100, 600), 1.0);
+        // The last switch is far below the visible part.
+        for _ in 0..60 {
+            s.run("key Tab").unwrap();
+            if s.mem.hits.iter().any(|h| h.id == s.mem.focus && h.name == "Check for updates") {
+                break;
+            }
+        }
+        s.run("key Space").unwrap();
+        assert!(!s.app.set.check_updates);
+        let on_screen = |s: &Stage, name: &str| s.mem.hits.iter().any(|h| h.name == name && h.r.h > 10.0);
+        assert!(on_screen(&s, "Check for updates"));
+        s.run("key Home").unwrap();
+        assert!(!on_screen(&s, "Check for updates"));
+        s.run("key PageDown; key End").unwrap();
+        assert!(on_screen(&s, "Check for updates"));
+    }
+
+    #[test]
+    fn a_battery_has_its_own_page() {
+        let mut s = stage("battery", Page::Performance, (1200, 760), 1.0);
+        s.run("expect Battery; press Battery On battery 62%  14.2 W").unwrap();
+        let snap = s.app.snap.clone().unwrap();
+        assert_eq!(s.app.performance.selected(&snap), crate::pages::performance::Which::Battery(snap.batteries.last().unwrap().index));
+    }
+
+    #[test]
+    fn a_new_version_is_offered() {
+        use crate::app::Update;
+        let mut s = stage("update", Page::Settings, (1200, 3000), 1.0);
+        s.app.update = Update::Found(taskmgr_core::update::Release { version: "99.0.0".into(), setup: None });
+        s.run("press Open page; did InstallUpdate").unwrap();
+    }
+
+    #[test]
+    fn the_small_view_is_switched_and_filled() {
+        use crate::settings::MiniRow;
+        let mut s = stage("mini", Page::Settings, (1200, 3000), 1.0);
+        s.run("press Show the small view").unwrap();
+        assert!(s.app.set.mini.on);
+        s.app.act(Action::MiniRow(MiniRow::Cpu));
+        s.app.act(Action::MiniRow(MiniRow::Network));
+        assert_eq!(s.app.set.mini.rows, [MiniRow::Gpu, MiniRow::Memory, MiniRow::Network]);
     }
 
     #[test]

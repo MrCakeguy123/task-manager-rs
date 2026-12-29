@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use sha2::{Digest, Sha256};
-use taskmgr_core::elevated::{install_dir, is_ours, mark_sensors, replacement, same_file, sensors_installed, set_replacement, APP_EXE, HELPER_EXE, TASK_NAME};
+use taskmgr_core::elevated::{install_dir, is_ours, mark_sensors, replacement, same_file, sensors_installed, set_replacement, set_up, APP_EXE, HELPER_EXE, OTHER_USER, QUIT_MESSAGE, TASK_NAME, WINDOW_CLASS};
 use taskmgr_core::util::system_dir;
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INSTALL_FAILURE, WIN32_ERROR};
+use taskmgr_core::process::{Proc, ProcMonitor};
+use windows::Win32::Foundation::{ERROR_BUSY, ERROR_FILE_NOT_FOUND, ERROR_INSTALL_FAILURE, WIN32_ERROR};
 
 type Res = windows::core::Result<()>;
 
@@ -34,13 +35,52 @@ fn put(name: &str) -> Res {
     if same_file(&from, &to) {
         return Ok(());
     }
-    let old = dir.join(format!("{name}.old"));
-    let _ = std::fs::remove_file(&old);
-    if to.exists() && std::fs::remove_file(&to).is_err() {
-        // A running program cannot be deleted, but it can be renamed.
-        std::fs::rename(&to, &old).map_err(io)?;
+    // Only setup changes what setup has installed.
+    if set_up() && to.exists() {
+        return Ok(());
     }
-    std::fs::copy(&from, &to).map(|_| ()).map_err(io)
+    swap(&from, &to)
+}
+
+/// The old file stays in its place until the new one is complete: Ctrl+Shift+Esc may point to it.
+fn swap(from: &Path, to: &Path) -> Res {
+    let beside = |end: &str| PathBuf::from(format!("{}.{end}", to.display()));
+    let (new, old) = (beside("new"), beside("old"));
+    if let Err(e) = std::fs::copy(from, &new) {
+        let _ = std::fs::remove_file(&new);
+        return Err(io(e));
+    }
+    let _ = std::fs::remove_file(&old);
+    // A running program cannot be deleted, but it can be renamed.
+    let moved = to.exists() && std::fs::rename(to, &old).is_ok();
+    let r = std::fs::rename(&new, to).map_err(io);
+    if r.is_err() {
+        let _ = std::fs::remove_file(&new);
+        if moved {
+            let _ = std::fs::rename(&old, to);
+        }
+    } else {
+        let _ = std::fs::remove_file(&old);
+    }
+    r
+}
+
+/// Whether the administrator rights belong to another account than the one that is signed in here.
+fn other_user() -> bool {
+    use windows::core::PWSTR;
+    use windows::Win32::System::RemoteDesktop::{WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName, WTS_CURRENT_SESSION};
+    let mut p = PWSTR::null();
+    let mut n = 0;
+    let here = unsafe {
+        if WTSQuerySessionInformationW(None, WTS_CURRENT_SESSION, WTSUserName, &mut p, &mut n).is_err() {
+            return false;
+        }
+        let s = p.to_string().unwrap_or_default();
+        WTSFreeMemory(p.0.cast());
+        s
+    };
+    let me = std::env::var("USERNAME").unwrap_or_default();
+    !here.is_empty() && !me.is_empty() && !here.eq_ignore_ascii_case(&me)
 }
 
 fn schtasks(args: &[&str]) -> std::io::Result<bool> {
@@ -75,6 +115,10 @@ pub fn sensors(on: bool) -> Res {
         mark_sensors(false)?;
         cleanup();
         return Ok(());
+    }
+    // The task and its pipe would belong to an account that is not signed in.
+    if other_user() {
+        return Err(windows::core::HRESULT(OTHER_USER as i32).into());
     }
     ensure_driver()?;
     let _ = schtasks(&["/End", "/TN", TASK_NAME]);
@@ -119,6 +163,65 @@ pub fn update() -> Res {
     Ok(())
 }
 
+/// Programs that run from the install folder, except this one.
+fn running() -> Vec<Proc> {
+    let dir = format!("{}\\", install_dir().display()).to_lowercase();
+    let me = std::process::id();
+    let mut l = ProcMonitor::new(1).sample().unwrap_or_default();
+    l.retain(|p| p.key.pid != me && p.meta.path.as_deref().is_some_and(|x| x.to_lowercase().starts_with(&dir) && (is(x, APP_EXE) || is(x, HELPER_EXE))));
+    l
+}
+
+/// Also true for a copy that was renamed to ".old" while it was running.
+fn is(path: &str, exe: &str) -> bool {
+    taskmgr_core::util::file_name(path).to_lowercase().starts_with(&exe.to_lowercase())
+}
+
+/// Ends the installed copies. The app gets the chance to save its history first.
+pub fn close() -> Res {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, PostMessageW};
+    let ids: Vec<u32> = running().iter().filter(|p| p.meta.path.as_deref().is_some_and(|x| is(x, APP_EXE))).map(|p| p.key.pid).collect();
+    let class = HSTRING::from(WINDOW_CLASS);
+    let mut last = None;
+    while let Ok(h) = unsafe { FindWindowExW(None, last, &class, None) } {
+        last = Some(h);
+        // Copies from other folders too: a new one would only bring the running one forward.
+        unsafe {
+            let _ = PostMessageW(Some(h), QUIT_MESSAGE, WPARAM(0), LPARAM(0));
+        }
+    }
+    let app_runs = || running().iter().any(|p| ids.contains(&p.key.pid));
+    for _ in 0..30 {
+        if ids.is_empty() || !app_runs() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let _ = schtasks(&["/End", "/TN", TASK_NAME]);
+    for _ in 0..15 {
+        let left = running();
+        if left.is_empty() {
+            return Ok(());
+        }
+        for p in left {
+            let _ = taskmgr_core::actions::end(p.key);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    Err(ERROR_BUSY.to_hresult().into())
+}
+
+/// The first failure is reported, but every step is tried.
+pub fn remove() -> Res {
+    let replaced = replace(false);
+    let closed = close();
+    let sensors = if sensors_installed() { sensors(false) } else { Ok(()) };
+    remove_old_copies();
+    replaced.and(sensors).and(closed)
+}
+
 /// Files that were in use during an update.
 pub fn remove_old_copies() {
     for f in [APP_EXE, HELPER_EXE] {
@@ -126,9 +229,9 @@ pub fn remove_old_copies() {
     }
 }
 
-/// Removes the installed copies once nothing uses them.
+/// Removes the installed copies once nothing uses them. Those from setup stay until it is uninstalled.
 fn cleanup() {
-    if sensors_installed() || replacement().is_some_and(|r| is_ours(&r)) {
+    if set_up() || sensors_installed() || replacement().is_some_and(|r| is_ours(&r)) {
         return;
     }
     let dir = install_dir();
@@ -171,7 +274,8 @@ fn ensure_driver() -> Res {
     // Checked and run from the protected folder, so the file cannot be swapped in between.
     let dir = install_dir();
     std::fs::create_dir_all(&dir).map_err(io)?;
-    let safe = dir.join(DRIVER_SETUP);
+    // Another name than the file that setup may have put there.
+    let safe = dir.join("driver-setup.exe");
     std::fs::copy(&setup, &safe).map_err(io)?;
     let hash = Sha256::digest(std::fs::read(&safe).map_err(io)?).iter().map(|b| format!("{b:02x}")).collect::<String>();
     let r = if hash == SETUP_HASH.trim() {
@@ -200,6 +304,23 @@ mod tests {
         let x = task_xml("S-1-5-21-1", &install_dir().join(HELPER_EXE));
         assert!(x.contains("Program Files") && x.contains("<Arguments>serve</Arguments>") && x.contains("S-1-5-21-1"));
         assert!(!x.contains("<Triggers>"));
+    }
+
+    #[test]
+    fn a_program_is_replaced_completely_or_not_at_all() {
+        let d = std::env::temp_dir().join(format!("taskmgr-rs-swap-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (a, b) = (d.join("a.exe"), d.join("b.exe"));
+        std::fs::write(&a, "new").unwrap();
+        std::fs::write(&b, "old").unwrap();
+        assert!(swap(&d.join("missing"), &b).is_err());
+        assert_eq!(std::fs::read(&b).unwrap(), b"old");
+        swap(&a, &b).unwrap();
+        assert_eq!(std::fs::read(&b).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+        std::fs::remove_dir_all(d).unwrap();
+        assert!(is("C:\\X\\TaskManager.exe.old", APP_EXE) && !is("C:\\X\\unins000.exe", APP_EXE));
+        assert!(!other_user());
     }
 
     #[test]

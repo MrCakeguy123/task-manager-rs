@@ -8,6 +8,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::apps::{group, AppGroup};
+use crate::battery::{BatteryMonitor, BatterySample};
 use crate::cpu::{CpuInfo, CpuMonitor, CpuSample};
 use crate::disk::{DiskMonitor, DiskSample};
 use crate::gpu::{GpuSample, GpuWorker};
@@ -36,6 +37,8 @@ pub struct Snapshot {
     pub disks: Vec<DiskSample>,
     pub nets: Vec<NetSample>,
     pub gpus: Vec<GpuSample>,
+    pub npus: Vec<GpuSample>,
+    pub batteries: Vec<BatterySample>,
     pub procs: Vec<Proc>,
     pub groups: Vec<AppGroup>,
     pub services: Arc<Vec<Service>>,
@@ -82,6 +85,7 @@ pub struct Collector {
     disks: DiskMonitor,
     nets: NetMonitor,
     gpu: GpuWorker,
+    batteries: BatteryMonitor,
     pub procs: ProcMonitor,
     names: Names,
     helper: HelperLink,
@@ -115,6 +119,7 @@ impl Collector {
             disks: DiskMonitor::new(),
             nets: NetMonitor::new(),
             gpu,
+            batteries: BatteryMonitor::default(),
             procs,
             names,
             helper: HelperLink::start(),
@@ -140,6 +145,9 @@ impl Collector {
             }
         }
         let windows = crate::winenum::app_windows();
+        if let Some(h) = self.helper.latest() {
+            self.procs.learn(&h.owners);
+        }
         let mut procs = self.procs.sample().unwrap_or_default();
         let cpu = self.cpu.sample().unwrap_or_default();
         let mut mem = self.mem.sample();
@@ -147,6 +155,7 @@ impl Collector {
         let nets = self.nets.sample();
         let helper = self.helper.latest();
         let gpu = self.gpu.finish(Duration::from_millis(if first { 1500 } else { 250 }));
+        let (npus, gpus): (Vec<_>, Vec<_>) = gpu.gpus.into_iter().partition(|g| g.info.npu);
         if first {
             self.names.settle(Duration::from_millis(600));
         }
@@ -211,7 +220,9 @@ impl Collector {
             mem_info: self.mem_info.clone(),
             disks,
             nets,
-            gpus: gpu.gpus,
+            gpus,
+            npus,
+            batteries: self.batteries.sample(),
             procs,
             groups,
             services: self.services.clone(),

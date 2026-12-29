@@ -87,6 +87,19 @@ pub fn collect(s: &Snapshot) -> Vec<Sensor> {
         push(&d, "Memory", Unit::MHz, g.mem_mhz, from);
         push(&d, "Busiest engine", Unit::Percent, Some(g.load), "Windows");
     }
+    for g in &s.npus {
+        let d = arc(&g.info.name);
+        push(&d, "Core", Unit::Celsius, g.temp_c, "Windows");
+        push(&d, "Busiest engine", Unit::Percent, Some(g.load), "Windows");
+    }
+    for b in &s.batteries {
+        let d = arc(if b.info.ups { "Backup battery" } else { "Battery" });
+        push(&d, "Charge", Unit::Percent, Some(b.percent), "Windows");
+        push(&d, "Power", Unit::Watt, b.rate_w.map(f64::abs), "Windows");
+        push(&d, "Battery voltage", Unit::Volt, b.voltage_v, "Windows");
+        push(&d, "Battery", Unit::Celsius, b.temp_c, "Windows");
+        push(&d, "Health", Unit::Percent, b.info.health(), "Windows");
+    }
     for k in &s.disks {
         let letters = k.info.letters.join(" ");
         let model = if k.info.model.is_empty() { format!("Disk {}", k.index) } else { k.info.model.clone() };

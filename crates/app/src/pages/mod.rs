@@ -1,3 +1,4 @@
+pub mod battery;
 pub mod details;
 pub mod history;
 pub mod performance;

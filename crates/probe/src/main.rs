@@ -6,7 +6,7 @@ use taskmgr_core::apps::Kind;
 use taskmgr_core::system::{Collector, Snapshot};
 use taskmgr_core::{sensors, startup, users};
 
-const HELP: &str = "taskmgr-probe [all|cpu|memory|disks|network|gpu|apps|processes|services|startup|users|sensors|cost] [seconds]";
+const HELP: &str = "taskmgr-probe [all|cpu|memory|disks|network|gpu|battery|update|apps|processes|services|startup|users|sensors|cost] [seconds]";
 
 fn mb(v: u64) -> f64 {
     v as f64 / 1048576.0
@@ -52,10 +52,16 @@ fn main() {
         }
     }
     if all || what == "gpu" {
-        for g in &s.gpus {
+        for g in s.gpus.iter().chain(&s.npus) {
             println!("GPU {} load {:.1}% ded {:.0}/{:.0} MB shared {:.0}/{:.0} MB temp {:?} power {:?}/{:?} W fan {:?}% {:?} rpm core {:?} mem {:?} MHz", g.info.name, g.load, mb(g.dedicated), mb(g.info.dedicated_total), mb(g.shared), mb(g.info.shared_total), g.temp_c, g.power_w, g.power_limit_w, g.fan_percent, g.fan_rpm, g.core_mhz, g.mem_mhz);
             println!("  driver {} {} dx {} {} engines {:?}", g.info.driver_version, g.info.driver_date, g.info.directx, g.info.location, g.engines.iter().map(|e| format!("{} {:.1}", e.name, e.load)).collect::<Vec<_>>());
         }
+    }
+    if all || what == "battery" {
+        s.batteries.iter().for_each(|b| println!("BATTERY {} {b:?}", b.state()));
+    }
+    if what == "update" {
+        println!("{:?}", taskmgr_core::update::latest());
     }
     if all || what == "apps" {
         for k in [Kind::App, Kind::Background, Kind::Windows] {

@@ -99,6 +99,8 @@ pub struct Hit {
     /// More about it, for assistive tools.
     pub detail: String,
     pub on: bool,
+    /// Top and bottom without clipping, for a widget that its page can scroll to.
+    pub reach: Option<(f32, f32)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -220,6 +222,8 @@ pub struct Ui<'a> {
     pub mods: Mods,
     layer: u8,
     clips: Vec<Rect>,
+    /// Set while a page registers controls that it can scroll to.
+    pub reach: bool,
 }
 
 impl<'a> Ui<'a> {
@@ -244,7 +248,7 @@ impl<'a> Ui<'a> {
             m.focus = 0;
         }
         let bounds = c.bounds();
-        let mut ui = Self { c, t, m, icons, ev, mouse, mods, layer: 0, clips: vec![bounds] };
+        let mut ui = Self { c, t, m, icons, ev, mouse, mods, reach: false, layer: 0, clips: vec![bounds] };
         if ev == Event::Key(Key::Tab) {
             ui.step_focus();
         }
@@ -264,7 +268,7 @@ impl<'a> Ui<'a> {
             .m
             .hits
             .iter()
-            .filter(|h| h.layer == top && !matches!(h.role, Role::Pane | Role::Text | Role::Row | Role::Header) && h.r.w > 0.0 && h.r.h > 0.0)
+            .filter(|h| h.layer == top && !matches!(h.role, Role::Pane | Role::Text | Role::Row | Role::Header) && (h.r.w > 0.0 && h.r.h > 0.0 || h.reach.is_some()))
             .map(|h| h.id)
             .collect();
         if list.is_empty() {
@@ -337,7 +341,7 @@ impl<'a> Ui<'a> {
 
     pub fn hit_on(&mut self, id: Id, r: Rect, role: Role, name: &str, on: bool) -> Resp {
         let vis = r.intersect(*self.clips.last().unwrap_or(&r));
-        self.m.next.push(Hit { id, r: vis, layer: self.layer, role, name: name.to_string(), detail: String::new(), on });
+        self.m.next.push(Hit { id, r: vis, layer: self.layer, role, name: name.to_string(), detail: String::new(), on, reach: self.reach.then_some((r.y, r.bottom())) });
         let hover = self.m.hot == id;
         let mut out = Resp { hover, ..Default::default() };
         match self.ev {
@@ -543,6 +547,34 @@ impl<'a> Ui<'a> {
             s.pos = s.target;
         }
         self.c.snap(s.pos)
+    }
+
+    /// Keyboard for a page of controls: the usual keys move it, and Tab brings hidden ones into view.
+    /// The controls have to be registered with `reach` on.
+    pub fn scroll_keys(&mut self, id: Id, view: Rect) {
+        let Event::Key(k) = self.ev else { return };
+        if self.m.top_layer() != self.layer {
+            return;
+        }
+        let edits = self.m.next.iter().any(|h| h.id == self.m.focus && h.role == Role::Edit);
+        let focus = self.m.next.iter().find(|h| h.id == self.m.focus).and_then(|h| h.reach);
+        let s = self.m.scrolls.entry(id).or_default();
+        match k {
+            Key::Tab => {
+                if let Some((top, bottom)) = focus {
+                    if top < view.y + 20.0 {
+                        s.glide(s.pos + top - view.y - 60.0);
+                    } else if bottom > view.bottom() - 20.0 {
+                        s.glide(s.pos + bottom - view.bottom() + 60.0);
+                    }
+                }
+            }
+            Key::PageDown => s.glide(s.target + view.h * 0.85),
+            Key::PageUp => s.glide(s.target - view.h * 0.85),
+            Key::Home if !edits => s.glide(0.0),
+            Key::End if !edits => s.glide(s.max),
+            _ => {}
+        }
     }
 
     /// Thin Windows 11 scroll bar that widens under the pointer. Draw it after the content.

@@ -1,10 +1,9 @@
 //! Settings, laid out like the original's page.
 
-use taskmgr_core::elevated::APP_EXE;
-
-use crate::app::{Action, App, Item, Page};
+use crate::app::{Action, App, Item, Page, Update};
+use crate::fmt;
 use crate::gfx::{rect, Align, Rect};
-use crate::settings::{Look, Speed};
+use crate::settings::{AlertLimits, Look, MiniView, Speed};
 use crate::theme::*;
 use crate::ui::{id, sub, Id, Ui};
 
@@ -58,8 +57,9 @@ pub fn show(app: &mut App, ui: &mut Ui, sheet: Rect) {
     let w = (sheet.w - 48.0).min(1000.0);
     let mut f = Flow { x: sheet.x + 24.0, y: sheet.y + 20.0 - off, w };
     let top = f.y;
-    ui.c.text("Settings", rect(f.x, f.y, f.w, 40.0), TITLE, ui.t.text, Align::Left);
-    f.y += 36.0;
+    ui.reach = true;
+    ui.c.text("Settings", rect(f.x, f.y, f.w, 28.0), SUBTITLE, ui.t.text, Align::Left);
+    f.y += 28.0;
 
     f.title(ui, "Appearance");
     let look = app.set.look;
@@ -101,8 +101,41 @@ pub fn show(app: &mut App, ui: &mut Ui, sheet: Rect) {
         app.set.keep_running = !app.set.keep_running;
     }
 
-    f.title(ui, "Readings");
     let st = app.helper.clone();
+    if toggle(app, ui, &mut f, icon::POWER, "Start with Windows", "Starts in the notification area when you sign in, so alerts and App history cover the whole day", st.autostart) {
+        app.act(Action::Autostart(!st.autostart));
+    }
+
+    f.title(ui, "Small view");
+    if toggle(app, ui, &mut f, icon::SMALL_VIEW, "Show the small view", "Load and temperatures in a corner, above other windows and games in borderless mode. Drag it to move it, right-click it to choose the figures", app.set.mini.on) {
+        app.act(Action::Mini(!app.set.mini.on));
+    }
+    let r = f.card(ui, icon::THEME, "Background", "How solid it is. With None, only the figures are visible", 200.0);
+    let now = app.set.mini.opacity;
+    let name = |v: u32| if v == 0 { "None".to_string() } else { format!("{v}%") };
+    choice(app, ui, id("set-mini-opacity"), r, "Background", &name(now), MiniView::OPACITIES.iter().map(|v| Item::new(&name(*v), Action::MiniOpacity(*v)).radio(*v == now)).collect());
+    if toggle(app, ui, &mut f, icon::WINDOW, "Click through", "Clicks on the small view go to the window below it", app.set.mini.through) {
+        app.act(Action::MiniThrough(!app.set.mini.through));
+    }
+
+    f.title(ui, "Alerts");
+    let a = app.set.alerts;
+    let fahrenheit = app.set.fahrenheit;
+    let limit = |app: &mut App, ui: &mut Ui, f: &mut Flow, title: &str, text: &str, now: Option<u32>, choices: &[u32], with: &dyn Fn(Option<u32>) -> AlertLimits| {
+        let name = |v: Option<u32>| v.map(|v| fmt::temp(v as f64, fahrenheit)).unwrap_or_else(|| "Off".into());
+        let r = f.card(ui, icon::BELL, title, text, 200.0);
+        let items = choices.iter().map(|v| Some(*v)).chain([None]).map(|v| Item::new(&name(v), Action::SetAlerts(with(v))).radio(v == now)).collect();
+        choice(app, ui, sub(sid, id(title)), r, title, &name(now), items);
+    };
+    let warm = [80, 85, 90, 95, 100];
+    limit(app, ui, &mut f, "CPU temperature", "Notify when it stays this high for 10 seconds while the app runs. Needs the sensors", a.cpu, &warm, &|v| AlertLimits { cpu: v, ..a });
+    limit(app, ui, &mut f, "GPU temperature", "Notify when a graphics card stays this hot", a.gpu, &warm, &|v| AlertLimits { gpu: v, ..a });
+    limit(app, ui, &mut f, "Drive temperature", "Notify when a drive stays this hot", a.drive, &[55, 60, 65, 70, 75, 80], &|v| AlertLimits { drive: v, ..a });
+    if toggle(app, ui, &mut f, icon::BELL, "Stopped fans", "Notify when a mainboard fan stops although the CPU is warm", a.fans) {
+        app.act(Action::SetAlerts(AlertLimits { fans: !a.fans, ..a }));
+    }
+
+    f.title(ui, "Readings");
     let text = if st.driver {
         "Reads CPU temperature, power and voltage, motherboard fans, SATA drive temperatures, and send and receive rates per app. Windows asks for administrator rights once."
     } else {
@@ -150,10 +183,27 @@ pub fn show(app: &mut App, ui: &mut Ui, sheet: Rect) {
         app.act(Action::ResetSettings);
     }
 
-    f.y += 14.0;
-    let v = format!("{} {}", APP_EXE.trim_end_matches(".exe"), env!("CARGO_PKG_VERSION"));
-    ui.c.text(&v, rect(f.x, f.y, 300.0, 20.0), CAPTION, ui.t.text2, Align::Left);
-    f.y += 36.0;
+    f.title(ui, "Updates");
+    let own = env!("CARGO_PKG_VERSION");
+    let (text, button, on) = match &app.update {
+        Update::Found(r) if r.setup.is_some() && app.can_install() => (format!("Version {} is available. This is {own}. The app downloads it, closes and opens again; Windows asks for administrator rights", r.version), "Update", true),
+        Update::Found(r) => (format!("Version {} is available. This is {own}", r.version), "Open page", true),
+        Update::Installing(r) => (format!("Installing version {}", r.version), "Update", false),
+        Update::Asking => ("Asking GitHub".into(), "Check now", false),
+        Update::Current => (format!("This is version {own}"), "Check now", true),
+    };
+    let found = matches!(app.update, Update::Found(_));
+    let r = f.card(ui, icon::DOWNLOAD, "Task Manager RS", &text, 150.0);
+    if ui.button(id("set-check"), r, button, found, on) {
+        app.act(if found { Action::InstallUpdate } else { Action::CheckUpdates });
+    }
+    if toggle(app, ui, &mut f, icon::DOWNLOAD, "Check for updates", "Asks GitHub once a day whether there is a newer version. Nothing about you or this PC is sent along", app.set.check_updates) {
+        app.set.check_updates = !app.set.check_updates;
+    }
+
+    f.y += 20.0;
     ui.m.scroll(height).max = f.y - top + 20.0;
+    ui.reach = false;
+    ui.scroll_keys(sid, sheet);
     ui.vbar(sid, sheet);
 }

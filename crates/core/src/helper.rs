@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::startup::Impact;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct CpuSensors {
     pub package_c: Option<f64>,
@@ -55,6 +57,12 @@ pub struct Frame {
     pub net: HashMap<u32, (f64, f64)>,
     #[serde(default)]
     pub net_ok: bool,
+    /// Lowercase program paths and what they cost at the last sign-ins.
+    #[serde(default)]
+    pub startup: Arc<HashMap<String, Impact>>,
+    /// User names by PID; Windows tells them only to administrators.
+    #[serde(default)]
+    pub owners: HashMap<u32, Arc<str>>,
     /// Why a source has no data, in plain words.
     #[serde(default)]
     pub notes: Vec<String>,

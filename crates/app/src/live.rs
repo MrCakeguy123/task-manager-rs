@@ -55,6 +55,13 @@ pub struct GpuLive {
     pub temp: Ring,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct BatteryLive {
+    pub charge: Ring,
+    /// Watts, in either direction.
+    pub power: Ring,
+}
+
 #[derive(Default)]
 pub struct Live {
     /// Readings so far; moves the graphs' grid along with the data.
@@ -69,6 +76,7 @@ pub struct Live {
     pub disks: HashMap<u32, DiskLive>,
     pub nets: HashMap<u64, NetLive>,
     pub gpus: HashMap<i64, GpuLive>,
+    pub batteries: HashMap<u32, BatteryLive>,
     /// Lowest and highest value per sensor since the app started.
     pub ranges: HashMap<String, (f64, f64)>,
     /// The last three readings of each resource in percent.
@@ -122,7 +130,7 @@ impl Live {
             l.send.push(n.send_bps);
             l.recv.push(n.recv_bps);
         }
-        for g in &s.gpus {
+        for g in s.gpus.iter().chain(&s.npus) {
             let l = self.gpus.entry(g.info.luid).or_default();
             l.load.push(g.load);
             l.dedicated.push(g.dedicated as f64);
@@ -131,6 +139,11 @@ impl Live {
             for e in &g.engines {
                 l.engines.entry(e.name.to_string()).or_default().push(e.load);
             }
+        }
+        for b in &s.batteries {
+            let l = self.batteries.entry(b.index).or_default();
+            l.charge.push(b.percent);
+            l.power.push(nan(b.rate_w.map(f64::abs)));
         }
         for x in taskmgr_core::sensors::collect(s) {
             let r = self.ranges.entry(sensor_key(&x)).or_insert((x.value, x.value));

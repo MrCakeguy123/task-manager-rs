@@ -148,6 +148,8 @@ fn measure(latest: &Latest) {
     let mut net = Network::start().map_err(&mut keep).ok();
     let mut disk_c = disks::temperatures();
     let chip = board.as_ref().map(|b| b.chip()).unwrap_or_default();
+    let startup = Arc::new(taskmgr_core::startup::measured(user_sid().ok().as_deref()));
+    let mut owners = taskmgr_core::process::Owners::default();
     let mut tick = 0u64;
     let mut next = Instant::now();
     let mut last_board = (Vec::new(), Instant::now());
@@ -169,6 +171,8 @@ fn measure(latest: &Latest) {
             disk_c: disk_c.clone(),
             net_ok: net.is_some(),
             net: net.as_mut().map(|n| n.rates()).unwrap_or_default(),
+            startup: startup.clone(),
+            owners: owners.list(),
             notes: notes.clone(),
         };
         if let Ok(mut g) = latest.frame.lock() {

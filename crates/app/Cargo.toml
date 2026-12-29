@@ -1,0 +1,27 @@
+[package]
+name = "taskmgr-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# The name must not be "taskmgr": replacing Ctrl+Shift+Esc redirects every program with that name.
+[[bin]]
+name = "TaskManager"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+taskmgr-core = { path = "../core" }
+windows.workspace = true
+windows-core = "0.101"
+windows-numerics = "0.101"
+
+[build-dependencies]
+winresource = "0.1"
+
+[lints]
+workspace = true

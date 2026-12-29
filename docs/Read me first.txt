@@ -1,0 +1,15 @@
+Task Manager RS
+
+1. Keep this folder in a place where it can stay.
+2. Open TaskManager.exe.
+   If Windows shows "Windows protected your PC", choose "More info", then "Run anyway".
+3. On the Settings page you can turn on
+   - CPU and motherboard sensors (CPU temperature, power, fans, send and receive per app)
+   - Open with Ctrl+Shift+Esc
+   Windows asks for administrator rights for each of them.
+
+To remove it, turn both switches off, then delete this folder.
+Settings and history are in %LOCALAPPDATA%\taskmgr-rs.
+
+Copyright (C) 2026 MrCakeguy123. Licensed under the GNU General Public License, version 3 (License.txt),
+without any warranty. Source code: https://github.com/MrCakeguy123/task-manager-rs

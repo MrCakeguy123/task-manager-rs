@@ -1,0 +1,13 @@
+/target/
+/dist/
+/archive/
+*.log
+
+# Only the driver modules this app uses are part of the project. The build downloads the setup.
+/assets/pawnio/*
+!/assets/pawnio/IntelMSR.bin
+!/assets/pawnio/AMDFamily17.bin
+!/assets/pawnio/LpcIO.bin
+!/assets/pawnio/COPYING
+!/assets/pawnio/PawnIO_setup.sha256
+/TaskManagerRS*.zip

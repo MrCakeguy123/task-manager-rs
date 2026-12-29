@@ -1,0 +1,84 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # Programs that are passed on carry the project's own icon.
+  TASKMGR_RS_OWN_ICON: '1'
+  CARGO_TERM_COLOR: always
+  # Fixed, so that new style rules of a later version cannot stop a release.
+  RUST: '1.99.1'
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: test-${{ hashFiles('Cargo.lock') }}
+      - name: Rust
+        run: |
+          rustup toolchain install $env:RUST --profile minimal --component clippy
+          rustup default $env:RUST
+          rustc --version
+      - name: Driver setup
+        run: ./build.ps1 -FetchOnly
+      - name: Tests
+        run: cargo test --workspace
+      - name: Lints
+        run: cargo clippy --workspace -- -D warnings
+
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: build-${{ hashFiles('Cargo.lock') }}
+      - name: Rust
+        run: |
+          rustup toolchain install $env:RUST --profile minimal
+          rustup default $env:RUST
+      - name: Build
+        run: ./build.ps1
+      - name: Pack
+        run: Compress-Archive -Path dist\* -DestinationPath TaskManagerRS.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: TaskManagerRS
+          path: TaskManagerRS.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: TaskManagerRS
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          mv TaskManagerRS.zip "TaskManagerRS-${TAG#v}.zip"
+          sha256sum "TaskManagerRS-${TAG#v}.zip" | tee sums.txt
+          { cat docs/release-notes.md; printf '\nSHA-256 of the zip: `%s`\n' "$(cut -d' ' -f1 sums.txt)"; } > notes.md
+          gh release create "$TAG" "TaskManagerRS-${TAG#v}.zip" --title "Task Manager RS ${TAG#v}" --notes-file notes.md
